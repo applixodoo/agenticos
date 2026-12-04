@@ -1303,7 +1303,7 @@ grants nothing. A run's files are listed and downloaded from its page.
 |---|---|---|
 | `http.download` | Fetches a file over HTTP, streamed, and stores it | write |
 | `http.upload` | Sends a file to an HTTP endpoint, streamed from storage | write |
-| `file.read` | Reads a file as text, a JSON value or CSV rows | read |
+| `file.read` | Reads a file as text, a JSON value, CSV rows or base64 | read |
 | `file.write` | Stores text, a JSON value or rows as a file | write |
 | `text.extract` | The text of a TXT, JSON, CSV, text PDF or DOCX file | read |
 | `convert.csv_to_json` | A CSV file as a JSON file of rows | write |

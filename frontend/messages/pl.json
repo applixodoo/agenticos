@@ -19567,7 +19567,7 @@
       },
       "file_read": {
         "name": "Odczytaj plik",
-        "description": "Odczytaj jeden z plików runa jako tekst UTF-8, wartość JSON lub wiersze CSV."
+        "description": "Odczytaj jeden z plików runa jako tekst UTF-8, wartość JSON, wiersze CSV lub base64."
       },
       "file_write": {
         "name": "Zapisz plik",

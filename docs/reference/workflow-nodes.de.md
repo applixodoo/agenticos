@@ -1,5 +1,5 @@
 ---
-source_sha: "241f4f090d30"
+source_sha: "59a2f40249c6"
 ---
 
 # Workflow-Knoten { #workflow-nodes }
@@ -1412,7 +1412,7 @@ Herunterladen bereit.
 |---|---|---|
 | `http.download` | Holt eine Datei per HTTP, gestreamt, und speichert sie | write |
 | `http.upload` | Sendet eine Datei an einen HTTP-Endpunkt, gestreamt aus dem Speicher | write |
-| `file.read` | Liest eine Datei als Text, JSON-Wert oder CSV-Zeilen | read |
+| `file.read` | Liest eine Datei als Text, JSON-Wert, CSV-Zeilen oder Base64 | read |
 | `file.write` | Speichert Text, einen JSON-Wert oder Zeilen als Datei | write |
 | `text.extract` | Der Text einer TXT-, JSON-, CSV-, Text-PDF- oder DOCX-Datei | read |
 | `convert.csv_to_json` | Eine CSV-Datei als JSON-Datei mit Zeilen | write |

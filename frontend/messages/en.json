@@ -19794,7 +19794,7 @@
       },
       "file_read": {
         "name": "Read a file",
-        "description": "Read one of the run's files as UTF-8 text, a JSON value or CSV rows."
+        "description": "Read one of the run's files as UTF-8 text, a JSON value, CSV rows or base64."
       },
       "file_write": {
         "name": "Write a file",

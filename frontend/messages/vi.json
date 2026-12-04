@@ -19709,7 +19709,7 @@
       },
       "file_read": {
         "name": "Đọc tệp",
-        "description": "Đọc một tệp của run dưới dạng văn bản UTF-8, giá trị JSON hoặc các dòng CSV."
+        "description": "Đọc một tệp của run dưới dạng văn bản UTF-8, giá trị JSON, các dòng CSV hoặc base64."
       },
       "file_write": {
         "name": "Ghi tệp",

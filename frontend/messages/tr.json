@@ -15099,7 +15099,7 @@
       },
       "file_read": {
         "name": "Dosya oku",
-        "description": "Run’ın dosyalarından birini UTF-8 metin, JSON değeri veya CSV satırları olarak okuyun."
+        "description": "Run’ın dosyalarından birini UTF-8 metin, JSON değeri, CSV satırları veya base64 olarak okuyun."
       },
       "file_write": {
         "name": "Dosya yaz",
