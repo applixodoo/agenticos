@@ -19486,7 +19486,7 @@
       },
       "file_read": {
         "name": "Datei lesen",
-        "description": "Eine der Dateien des Runs als UTF-8-Text, JSON-Wert oder CSV-Zeilen lesen."
+        "description": "Eine der Dateien des Runs als UTF-8-Text, JSON-Wert, CSV-Zeilen oder Base64 lesen."
       },
       "file_write": {
         "name": "Datei schreiben",

@@ -1,5 +1,5 @@
 ---
-source_sha: "241f4f090d30"
+source_sha: "59a2f40249c6"
 ---
 
 # Nodos de workflow { #workflow-nodes }
@@ -1368,7 +1368,7 @@ concede nada. Los archivos de un run se listan y se descargan desde su página.
 |---|---|---|
 | `http.download` | Descarga un archivo por HTTP, en streaming, y lo guarda | write |
 | `http.upload` | Envía un archivo a un endpoint HTTP, en streaming desde el almacenamiento | write |
-| `file.read` | Lee un archivo como texto, un valor JSON o filas CSV | read |
+| `file.read` | Lee un archivo como texto, un valor JSON, filas CSV o base64 | read |
 | `file.write` | Guarda texto, un valor JSON o filas como archivo | write |
 | `text.extract` | El texto de un archivo TXT, JSON, CSV, PDF con texto o DOCX | read |
 | `convert.csv_to_json` | Un archivo CSV como archivo JSON de filas | write |

@@ -19674,7 +19674,7 @@
       },
       "file_read": {
         "name": "Ler um arquivo",
-        "description": "Lê um dos arquivos da execução como texto UTF-8, um valor JSON ou linhas CSV."
+        "description": "Lê um dos arquivos da execução como texto UTF-8, um valor JSON, linhas CSV ou base64."
       },
       "file_write": {
         "name": "Gravar um arquivo",

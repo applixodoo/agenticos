@@ -19,6 +19,12 @@ Two things are versioned separately from this file and worth knowing about:
 
 ## [Unreleased]
 
+### Added
+
+- Read a workflow file as base64 with **Read a file** (`parse_as: base64`), so
+  a PDF or another binary file can go to an MCP tool or an HTTP step without
+  the sandbox.
+
 ## [1.105.0] - 2026-12-03
 
 ### Added

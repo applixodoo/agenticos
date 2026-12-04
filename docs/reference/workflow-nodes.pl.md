@@ -1,5 +1,5 @@
 ---
-source_sha: "241f4f090d30"
+source_sha: "59a2f40249c6"
 ---
 
 # Węzły workflow { #workflow-nodes }
@@ -1345,7 +1345,7 @@ znajomość id niczego nie daje. Pliki runa są wymienione i do pobrania na jego
 |---|---|---|
 | `http.download` | Pobiera plik przez HTTP, strumieniowo, i go zapisuje | write |
 | `http.upload` | Wysyła plik do endpointu HTTP, strumieniowo z magazynu | write |
-| `file.read` | Czyta plik jako tekst, wartość JSON albo wiersze CSV | read |
+| `file.read` | Czyta plik jako tekst, wartość JSON, wiersze CSV albo base64 | read |
 | `file.write` | Zapisuje tekst, wartość JSON albo wiersze jako plik | write |
 | `text.extract` | Tekst pliku TXT, JSON, CSV, tekstowego PDF albo DOCX | read |
 | `convert.csv_to_json` | Plik CSV jako plik JSON z wierszami | write |

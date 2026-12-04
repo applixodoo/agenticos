@@ -19223,7 +19223,7 @@
       },
       "file_read": {
         "name": "Lire un fichier",
-        "description": "Lit un fichier du run comme texte UTF-8, valeur JSON ou lignes CSV."
+        "description": "Lit un fichier du run comme texte UTF-8, valeur JSON, lignes CSV ou base64."
       },
       "file_write": {
         "name": "Écrire un fichier",

@@ -17,7 +17,7 @@ register(
         version=1,
         name="Read a file",
         category="files",
-        description="Read one of the run's files as UTF-8 text, a JSON value or CSV rows.",
+        description="Read one of the run's files as UTF-8 text, a JSON value, CSV rows or base64.",
         kind="action",
         config_schema=FileReadConfig,
         input_schema=FileReadInput,

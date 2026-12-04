@@ -1,13 +1,16 @@
-"""`file.read`: one of the run's files as text, a JSON value or CSV rows.
+"""`file.read`: one of the run's files as text, a JSON value, CSV rows or base64.
 
 The whole result travels inline to the next step, so the file is bounded
 before anything is read: one larger than `max_bytes` fails before its bytes
 leave storage. A file that is not what `parse_as` says - not UTF-8, JSON that
 does not parse, a CSV row with the wrong number of fields - fails with
-`FILE_PARSE_FAILED` rather than handing on part of it.
+`FILE_PARSE_FAILED` rather than handing on part of it. `base64` reads any
+file, so a binary one can be handed to a step that takes its bytes as text,
+such as an MCP tool's argument.
 """
 
 import json
+from base64 import b64encode
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -23,7 +26,7 @@ MAX_READ_BYTES = 25_000_000
 class FileReadConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    parse_as: Literal["text", "json", "csv"] = "text"
+    parse_as: Literal["text", "json", "csv", "base64"] = "text"
     max_bytes: int = Field(default=10_000_000, ge=1, le=MAX_READ_BYTES)
 
 
@@ -43,6 +46,7 @@ class FileReadOutput(BaseModel):
     text: str | None = None
     json_value: Any = None
     rows: tuple[dict[str, str], ...] | None = None
+    base64: str | None = None
 
 
 async def handle(config: BaseModel | None, node_input: BaseModel | None) -> NodeResult:
@@ -51,6 +55,9 @@ async def handle(config: BaseModel | None, node_input: BaseModel | None) -> Node
     stored = await files.load(node_input.file, max_bytes=config.max_bytes)
     if isinstance(stored, Failed):
         return stored
+    if config.parse_as == "base64":
+        encoded = b64encode(stored.data).decode("ascii")
+        return Completed[FileReadOutput](output=FileReadOutput(base64=encoded))
     try:
         text = utf8(stored.data)
         if config.parse_as == "json":

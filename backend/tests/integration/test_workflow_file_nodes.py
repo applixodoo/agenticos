@@ -6,6 +6,7 @@ lookup, stores what it makes as a file of the run, and fails with a typed code
 - never a parser's exception - on a file it cannot read.
 """
 
+import base64
 import io
 import itertools
 import json
@@ -261,11 +262,28 @@ class TestWritingAndReading:
         )
         assert (await _error(seeded))["code"] == "FILE_PARSE_FAILED"
 
-    async def test_a_file_over_the_limit_is_refused_before_it_is_read(self, engine, storage):
+    async def test_a_binary_file_is_read_as_base64_and_nothing_else(self, engine, storage):
+        pdf = b"%PDF-1.7\n\x00\xff\xfe\x80 not UTF-8\n%%EOF"
+        run, _seeded = await _run_on(
+            engine,
+            storage,
+            _one_step("file.read", {"parse_as": "base64"}),
+            pdf,
+            content_type="application/pdf",
+        )
+        assert run.status == WorkflowRunStatus.SUCCEEDED.value, run.error
+        answer = run.output["structured"]
+        assert base64.b64decode(answer["base64"], validate=True) == pdf
+        assert answer.get("text") is None and answer.get("rows") is None
+
+    @pytest.mark.parametrize("parse_as", ["text", "base64"])
+    async def test_a_file_over_the_limit_is_refused_before_it_is_read(
+        self, engine, storage, parse_as
+    ):
         _run, seeded = await _run_on(
             engine,
             storage,
-            _one_step("file.read", {"max_bytes": 3}),
+            _one_step("file.read", {"parse_as": parse_as, "max_bytes": 3}),
             b"four",
             content_type="text/plain",
         )
