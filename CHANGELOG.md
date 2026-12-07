@@ -19,6 +19,12 @@ Two things are versioned separately from this file and worth knowing about:
 
 ## [Unreleased]
 
+### Fixed
+
+- The desktop app's console fills its window again after it moves between a
+  Retina and a standard display, or after the computer wakes from sleep. Before,
+  it could stay at half or double the window's size until the window was resized.
+
 ## [1.111.0] - 2026-12-06
 
 ### Added

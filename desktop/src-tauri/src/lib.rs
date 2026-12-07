@@ -1175,8 +1175,8 @@ fn open_window(app: &AppHandle, url: WebviewUrl) -> tauri::Result<WebviewWindow>
         window.set_background_color(Some(loading_color(appearance, system)))?;
     }
     let keeper = window.clone();
-    window.on_window_event(move |event| {
-        if let WindowEvent::CloseRequested { api, .. } = event {
+    window.on_window_event(move |event| match event {
+        WindowEvent::CloseRequested { api, .. } => {
             if settings::current(keeper.app_handle()).window.keep_running {
                 api.prevent_close();
                 if let Err(e) = keeper.hide() {
@@ -1186,8 +1186,36 @@ fn open_window(app: &AppHandle, url: WebviewUrl) -> tauri::Result<WebviewWindow>
                 keeper.app_handle().exit(0);
             }
         }
+        WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+            // Listeners run before Tauri's own resize. Off the main thread the
+            // call queues behind this event, so it is not overwritten.
+            let console = keeper.clone();
+            tauri::async_runtime::spawn_blocking(move || fill_window(&console));
+        }
+        _ => {}
     });
     Ok(window)
+}
+
+/// Stretch the console's webview over its whole window, in physical pixels.
+///
+/// The `unstable` feature, which the native browser's child webviews need, makes
+/// Tauri lay out the console's own webview as well: on a resize it converts the
+/// window's physical size with the scale factor of that moment, and on a scale
+/// change it does nothing. Moving between a 2x and a 1x display, or waking from
+/// sleep, can deliver the resize before the new factor, and the console is left
+/// at half or double its window until the next resize. Physical pixels need no
+/// factor.
+fn fill_window(console: &WebviewWindow) {
+    let filled = console.inner_size().and_then(|size| {
+        console.as_ref().set_bounds(tauri::Rect {
+            position: tauri::PhysicalPosition::new(0, 0).into(),
+            size: size.into(),
+        })
+    });
+    if let Err(e) = filled {
+        eprintln!("console bounds: {e}");
+    }
 }
 
 /// Reuse the native windows when changing servers. Destroy is queued by Tauri:
