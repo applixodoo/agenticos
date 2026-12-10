@@ -12489,6 +12489,7 @@
       "slack": "Slack",
       "mattermost": "Mattermost",
       "telegram": "Telegram",
+      "teams": "Microsoft Teams",
       "transform": "Transform",
       "model": "Models",
       "mcp": "MCP servers",

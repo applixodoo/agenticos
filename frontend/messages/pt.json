@@ -12373,6 +12373,7 @@
       "slack": "Slack",
       "mattermost": "Mattermost",
       "telegram": "Telegram",
+      "teams": "Microsoft Teams",
       "transform": "Transformar",
       "model": "Modelos",
       "mcp": "Servidores MCP",

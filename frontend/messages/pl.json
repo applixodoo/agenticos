@@ -12721,6 +12721,7 @@
       "slack": "Slack",
       "mattermost": "Mattermost",
       "telegram": "Telegram",
+      "teams": "Microsoft Teams",
       "transform": "Przekształcenia",
       "model": "Modele",
       "mcp": "Serwery MCP",

@@ -39,6 +39,7 @@ import {
   Mail,
   MessageSquareText,
   MessagesSquare,
+  Pencil,
   Play,
   Repeat,
   Reply,
@@ -205,6 +206,7 @@ const PLATFORM_MARKS: Record<string, NodeIcon> = {
   slack: brandMark("slack"),
   mattermost: brandMark("mattermost"),
   telegram: brandMark("telegram"),
+  teams: brandMark("microsoftteams"),
   // An app's group in the picker, which holds its trigger and its MCP actions.
   ...APP_MARKS,
 };
@@ -215,6 +217,7 @@ const PLATFORM_MARKS: Record<string, NodeIcon> = {
  */
 const OPERATION_ICONS: Record<string, NodeIcon> = {
   "message.send": Send,
+  "message.update": Pencil,
   "messages.read": MessageSquareText,
   "members.list": Users,
   "channels.find": Search,
@@ -256,6 +259,7 @@ export const PICKER_SECTIONS = [
       "slack",
       "mattermost",
       "telegram",
+      "teams",
       "mcp",
       "http",
       "email",

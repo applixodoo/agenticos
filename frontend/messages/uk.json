@@ -12231,6 +12231,7 @@
       "slack": "Slack",
       "mattermost": "Mattermost",
       "telegram": "Telegram",
+      "teams": "Microsoft Teams",
       "transform": "Перетворення",
       "model": "Моделі",
       "mcp": "MCP серверів",
