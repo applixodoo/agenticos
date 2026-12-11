@@ -1,5 +1,5 @@
 ---
-source_sha: "125a69f31f11"
+source_sha: "664c845d6426"
 ---
 
 # Sekrety i vault { #secrets-and-the-vault }
@@ -163,7 +163,7 @@ podpowiedź (hint) to ostatnie cztery znaki client id, który jest publiczny, a 
 sekretu.
 
 `microsoft_oauth_app` ma te same pola i jest wydawany inaczej: flow podłączania
-triggera Outlook loguje przez niego osobę, z delegowanym `Mail.Read` tego, kto
+triggera Outlook loguje przez niego osobę, z delegowanymi `Mail.Read` i `Mail.ReadWrite` tego, kto
 wyraża zgodę - jego własna skrzynka i współdzielone, które już może otworzyć -
 podczas gdy `entra_app` działa z uprawnieniami aplikacji przyznanymi dla całego
 tenanta. Jak `github_oauth_app` musi być widoczny dla organizacji i musi być
