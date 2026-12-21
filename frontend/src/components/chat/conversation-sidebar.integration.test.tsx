@@ -846,6 +846,15 @@ describe("the collapsed rail", () => {
     );
   });
 
+  it("offers only a new chat over the faces, with search and the board left to the open list", async () => {
+    const rail = await collapse();
+
+    expect(within(rail).getByRole("button", { name: "New chat" })).toBeInTheDocument();
+    expect(within(rail).queryByRole("button", { name: "Search chats" })).toBeNull();
+    expect(within(rail).queryByRole("link", { name: "Board" })).toBeNull();
+    expect(within(rail).queryByRole("button", { name: "Filter and sort" })).toBeNull();
+  });
+
   it("keeps earlier chats visible and reserves status marks for chats that need them", async () => {
     serve([
       { ...conversation("c-1", "Refund policy"), unread: true } as never,
@@ -921,16 +930,6 @@ describe("the collapsed rail", () => {
     const rail = await collapse();
 
     expect(await within(rail).findByRole("button", { name: "New conversation" })).toBeVisible();
-  });
-
-  it("keeps search and the board, and leaves filters to the list", async () => {
-    const rail = await collapse();
-
-    expect(within(rail).getByRole("link", { name: "Board" })).toBeVisible();
-    expect(within(rail).queryByRole("button", { name: "Filter and sort" })).toBeNull();
-    expect(within(rail).queryByRole("button", { name: "New chat" })).toBeNull();
-    await userEvent.click(within(rail).getByRole("button", { name: "Search chats" }));
-    expect(await screen.findByRole("dialog", { name: "Search chats" })).toBeVisible();
   });
 });
 
@@ -1042,6 +1041,54 @@ describe("the favourites band", () => {
     await userEvent.click(ownChat!);
     expect(screen.getByRole("menuitem", { name: "Share" })).toBeInTheDocument();
   });
+
+  it.each([
+    { view: "active", archived: false, archiveAction: "Archive" },
+    { view: "archived", archived: true, archiveAction: "Restore" },
+  ])(
+    "limits management of $view project chats to their starter",
+    async ({ view, archived, archiveAction }) => {
+      useAuthStore.setState({ user: { id: "reader" } as User });
+      useChatListPreferencesStore.setState({ groupedByUser: { reader: false } });
+      urlParams = new URLSearchParams({ view });
+      const rows: Conversation[] = [
+        { ...conversation("theirs", "Their plan"), user_id: "starter" },
+        { ...conversation("mine", "My plan"), user_id: "reader" },
+      ].map((row) => ({ ...row, project_id: "p-1", is_archived: archived }));
+      serve(rows);
+      vi.mocked(apiClient.delete).mockResolvedValue(undefined);
+      mount();
+
+      const theirTitle = await within(list()).findByRole("button", { name: "Their plan" });
+      const theirRow = theirTitle.closest<HTMLElement>("[data-conversation-layout]")!;
+      await userEvent.click(within(theirRow).getByRole("button", { name: "Conversation actions" }));
+      const theirMenu = within(screen.getByRole("menu"));
+      expect(theirMenu.getByRole("menuitem", { name: "Favourite" })).toBeVisible();
+      expect(theirMenu.queryByRole("menuitem", { name: "Rename" })).toBeNull();
+      expect(theirMenu.queryByRole("menuitem", { name: archiveAction })).toBeNull();
+      expect(theirMenu.queryByRole("menuitem", { name: "Delete" })).toBeNull();
+      expect(theirMenu.queryByRole("menuitem", { name: "Remove from my chats" })).toBeNull();
+      await userEvent.keyboard("{Escape}");
+
+      await userEvent.click(theirTitle);
+      await waitFor(() =>
+        expect(useConversationStore.getState().currentConversationId).toBe("theirs"),
+      );
+      expect(apiClient.get).toHaveBeenCalledWith(
+        "/conversations/theirs/messages?latest=true&limit=101",
+        expect.anything(),
+      );
+
+      const myTitle = within(list()).getByRole("button", { name: "My plan" });
+      const myRow = myTitle.closest<HTMLElement>("[data-conversation-layout]")!;
+      await userEvent.click(within(myRow).getByRole("button", { name: "Conversation actions" }));
+      const myMenu = within(screen.getByRole("menu"));
+      expect(myMenu.getByRole("menuitem", { name: "Rename" })).toBeVisible();
+      expect(myMenu.getByRole("menuitem", { name: archiveAction })).toBeVisible();
+      await userEvent.click(myMenu.getByRole("menuitem", { name: "Delete" }));
+      expect(apiClient.delete).toHaveBeenCalledWith("/conversations/mine");
+    },
+  );
 
   it("draws no star on a starred row, since the band it sits in says so", async () => {
     serve([conversation("c-1", "Rota cover", true)]);
@@ -1363,22 +1410,22 @@ describe("sidebar layout previews", () => {
 });
 
 describe("the list's default fold", () => {
-  it("opens on the rail until the reader opens the list, and remembers each choice", async () => {
+  it("opens on the list until the reader folds it, and remembers each choice", async () => {
     useChatListPreferencesStore.setState({ expandedByUser: {} });
     const view = mount();
-    const expand = await screen.findByRole("button", { name: "Expand conversations sidebar" });
-    expect(screen.queryByRole("button", { name: "Collapse conversations sidebar" })).toBeNull();
+    const collapse = await screen.findByRole("button", { name: "Collapse conversations sidebar" });
+    expect(screen.queryByRole("button", { name: "Expand conversations sidebar" })).toBeNull();
 
-    await userEvent.click(expand);
+    await userEvent.click(collapse);
     expect(
-      await screen.findByRole("button", { name: "Collapse conversations sidebar" }),
+      await screen.findByRole("button", { name: "Expand conversations sidebar" }),
     ).toBeVisible();
     view.unmount();
     mount();
-    await screen.findByRole("button", { name: "Collapse conversations sidebar" });
+    await screen.findByRole("button", { name: "Expand conversations sidebar" });
 
-    await userEvent.click(screen.getByRole("button", { name: "Collapse conversations sidebar" }));
-    expect(useChatListPreferencesStore.getState().expandedByUser[""]).toBe(false);
+    await userEvent.click(screen.getByRole("button", { name: "Expand conversations sidebar" }));
+    expect(useChatListPreferencesStore.getState().expandedByUser[""]).toBe(true);
   });
 });
 

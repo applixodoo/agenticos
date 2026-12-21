@@ -203,6 +203,8 @@ function ConversationItem({
   const tTime = useTranslations("time");
   const inSheet = useContext(ConversationSheetContext);
   const userId = useAuthStore((state) => state.user?.id);
+  const canManage =
+    !conversation.project_id || conversation.user_id == null || conversation.user_id === userId;
   const statusEditable = mayChangeStatus(conversation, userId);
   const locale = useLocale();
   const [isEditing, setIsEditing] = useState(false);
@@ -474,17 +476,19 @@ function ConversationItem({
             </>
           ) : (
             <>
-              <DropdownMenuItem
-                onSelect={() => {
-                  renaming.current = true;
-                  returnToActions.current = inSheet;
-                  setEditTitle(conversation.title ?? "");
-                  setIsEditing(true);
-                }}
-              >
-                <Pencil className="h-4 w-4" />
-                {t("rename")}
-              </DropdownMenuItem>
+              {canManage && (
+                <DropdownMenuItem
+                  onSelect={() => {
+                    renaming.current = true;
+                    returnToActions.current = inSheet;
+                    setEditTitle(conversation.title ?? "");
+                    setIsEditing(true);
+                  }}
+                >
+                  <Pencil className="h-4 w-4" />
+                  {t("rename")}
+                </DropdownMenuItem>
+              )}
               {/* Not for a project's chat: who reads it is the project's to say,
                   and the server refuses a share of one. */}
               {!conversation.project_id && (
@@ -497,25 +501,29 @@ function ConversationItem({
               {/* In the menu as well as on the row: the hover control does not
                   exist on a touch screen until something is long-pressed. */}
               {favouriteItem}
-              {conversation.is_archived ? (
-                <DropdownMenuItem onSelect={onUnarchive}>
-                  <ArchiveRestore className="h-4 w-4" />
-                  {t("restore")}
-                </DropdownMenuItem>
-              ) : (
-                <DropdownMenuItem onSelect={onArchive}>
-                  <Archive className="h-4 w-4" />
-                  {t("archive")}
-                </DropdownMenuItem>
+              {canManage && (
+                <>
+                  {conversation.is_archived ? (
+                    <DropdownMenuItem onSelect={onUnarchive}>
+                      <ArchiveRestore className="h-4 w-4" />
+                      {t("restore")}
+                    </DropdownMenuItem>
+                  ) : (
+                    <DropdownMenuItem onSelect={onArchive}>
+                      <Archive className="h-4 w-4" />
+                      {t("archive")}
+                    </DropdownMenuItem>
+                  )}
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    className="text-destructive focus:text-destructive"
+                    onSelect={onDelete}
+                  >
+                    <Trash2 className="h-4 w-4" />
+                    {t("delete")}
+                  </DropdownMenuItem>
+                </>
               )}
-              <DropdownMenuSeparator />
-              <DropdownMenuItem
-                className="text-destructive focus:text-destructive"
-                onSelect={onDelete}
-              >
-                <Trash2 className="h-4 w-4" />
-                {t("delete")}
-              </DropdownMenuItem>
             </>
           )}
         </DropdownMenuContent>
@@ -1157,9 +1165,7 @@ export function ConversationSidebar({ className }: ConversationSidebarProps) {
   );
   const setGrouped = useChatListPreferencesStore((state) => state.setGrouped);
   const reader = userId ?? "";
-  const isCollapsed = !useChatListPreferencesStore(
-    (state) => state.expandedByUser[reader] ?? false,
-  );
+  const isCollapsed = !useChatListPreferencesStore((state) => state.expandedByUser[reader] ?? true);
   const setExpanded = useChatListPreferencesStore((state) => state.setExpanded);
   const [searchOpen, setSearchOpen] = useState(false);
   const mobileSearch = useRef<HTMLButtonElement>(null);
@@ -1373,41 +1379,45 @@ export function ConversationSidebar({ className }: ConversationSidebarProps) {
       </button>
     </p>
   ) : null;
+  // Folded to its rail, the list keeps only a new chat: search and the board
+  // are a click away once it is opened, and three icons over the faces crowded them.
   const toolbar = (column = false) => (
     <div className={cn("flex shrink-0 items-center gap-0.5", column && "flex-col")}>
-      <IconButton
-        size="icon"
-        aria-label={ts("searchLabel")}
-        title={ts("searchLabel")}
-        onClick={() => setSearchOpen(true)}
-        className={HEADER_ICON}
-      >
-        <Search />
-      </IconButton>
-      {!column && filters()}
-      <IconButton
-        asChild
-        size="icon"
-        aria-label={ts("board")}
-        title={ts("board")}
-        className={HEADER_ICON}
-      >
-        <Link href={ROUTES.CHAT_BOARD}>
-          <SquareKanban />
-        </Link>
-      </IconButton>
       {!column && (
         <IconButton
           size="icon"
-          data-tour="chat-start"
-          aria-label={ts("newChat")}
-          title={ts("newChat")}
-          onClick={() => startNewChat()}
+          aria-label={ts("searchLabel")}
+          title={ts("searchLabel")}
+          onClick={() => setSearchOpen(true)}
           className={HEADER_ICON}
         >
-          <SquarePen />
+          <Search />
         </IconButton>
       )}
+      {!column && filters()}
+      {!column && (
+        <IconButton
+          asChild
+          size="icon"
+          aria-label={ts("board")}
+          title={ts("board")}
+          className={HEADER_ICON}
+        >
+          <Link href={ROUTES.CHAT_BOARD}>
+            <SquareKanban />
+          </Link>
+        </IconButton>
+      )}
+      <IconButton
+        size="icon"
+        data-tour={column ? undefined : "chat-start"}
+        aria-label={ts("newChat")}
+        title={ts("newChat")}
+        onClick={() => startNewChat()}
+        className={HEADER_ICON}
+      >
+        <SquarePen />
+      </IconButton>
       {column && sharedState.failed && (
         <IconButton
           size="icon"

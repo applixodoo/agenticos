@@ -15,13 +15,15 @@ import json
 import logging
 import uuid
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
-from app.core.permissions import AuthContext
+from app.core.permissions import CUSTOM_ROLE, AuthContext, Perm, Scope
 from app.services import mcp_connection as mcp_connection_module
 from app.services.mcp_connection import McpConnectionService
 from app.services.portals import PortalWriteNotGranted
@@ -61,7 +63,12 @@ class _Graph:
         self.folders = {"archive": "ARCHIVE", "inbox": "INBOX"}
         self.children = {("INBOX", "done"): "DONE"}
         self.fail: int | None = None
+        self.move_fail: int | None = None
         self.gone = False
+        self.version = 1
+        # Categories another writer adds between this step's read and its patch,
+        # once for each entry - what two runs marking one message at once do.
+        self.races: list[list[str]] = []
         self.requests: list[httpx.Request] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -94,15 +101,32 @@ class _Graph:
         if self.gone:
             return httpx.Response(404, json={"error": {"code": "ErrorItemNotFound"}})
         if request.method == "PATCH":
+            if self.races:
+                self.categories = [*self.categories, *self.races.pop(0)]
+                self.version += 1
+            if request.headers.get("If-Match") not in (None, self._etag()):
+                return httpx.Response(412, json={"error": {"code": "ErrorIrresolvableConflict"}})
             body = json.loads(request.content)
             self.categories = body.get("categories", self.categories)
             self.is_read = body.get("isRead", self.is_read)
+            self.version += 1
         elif request.method == "POST" and path.endswith("/move"):
+            if self.move_fail is not None:
+                return httpx.Response(self.move_fail, json={"error": {"code": "ErrorAccessDenied"}})
             self.folder = json.loads(request.content)["destinationId"]
             return httpx.Response(201, json={"id": MOVED})
         return httpx.Response(
-            200, json={"id": MESSAGE, "categories": self.categories, "isRead": self.is_read}
+            200,
+            json={
+                "id": MESSAGE,
+                "@odata.etag": self._etag(),
+                "categories": self.categories,
+                "isRead": self.is_read,
+            },
         )
+
+    def _etag(self) -> str:
+        return f'W/"v{self.version}"'
 
     def sent(self, method: str) -> list[httpx.Request]:
         return [request for request in self.requests if request.method == method]
@@ -193,6 +217,66 @@ class TestTheMerge:
         assert graph.sent("PATCH") == []
         assert result.output.message_id == MESSAGE
 
+    async def test_a_category_another_writer_added_meanwhile_is_kept(self, graph: _Graph):
+        """#3959 review: two runs read [A], one wrote [A, B], the other [A, C]."""
+        graph.categories = ["A"]
+        graph.races = [["C"]]
+
+        result = await _mark(categories=["B"])
+
+        assert isinstance(result, Completed)
+        assert graph.categories == ["A", "C", "B"]
+        assert result.output.categories == ["A", "C", "B"]
+        first, second = graph.sent("PATCH")
+        assert first.headers["If-Match"] == 'W/"v1"'
+        assert second.headers["If-Match"] == 'W/"v2"'
+
+    async def test_a_message_that_keeps_changing_stops_after_a_few_reads(self, graph: _Graph):
+        graph.races = [["X"], ["Y"], ["Z"]]
+
+        result = await _mark(categories=["B"])
+
+        assert _code(result) == "OUTLOOK_CALL_FAILED"
+        assert len(graph.sent("PATCH")) == 3
+
+    async def test_mark_unread_before_move_preserves_categories(self, graph: _Graph):
+        graph.is_read = True
+        graph.categories = ["Finance"]
+        result = await _mark(mark_unread=True, mailbox=SHARED, move_to_folder="Inbox/Done")
+        assert isinstance(result, Completed)
+        assert result.output.message_id == MOVED
+        assert result.output.categories == ["Finance"]
+        assert graph.is_read is False
+        writes = [r for r in graph.requests if r.method in {"PATCH", "POST"}]
+        assert [r.method for r in writes] == ["PATCH", "POST"]
+        assert json.loads(writes[0].content) == {"isRead": False}
+
+    async def test_unread_retry_leaves_unread_mail_untouched(self, graph: _Graph):
+        assert isinstance(await _mark(mark_unread=True), Completed)
+        assert graph.is_read is False
+        assert not graph.sent("PATCH")
+
+    @pytest.mark.parametrize("options", [{}, {"mark_read": False}])
+    async def test_existing_workflows_keep_read_mail_read(
+        self, graph: _Graph, options: dict[str, bool]
+    ):
+        graph.is_read = True
+        assert isinstance(await _mark(move_to_folder="Inbox/Done", **options), Completed)
+        assert graph.is_read is True
+        assert not graph.sent("PATCH")
+
+    async def test_conflicting_read_states_fail_before_graph(self, graph: _Graph):
+        with pytest.raises(ValidationError, match="Choose either"):
+            await _mark(mark_unread=True, mark_read=True)
+        assert not graph.requests
+
+    async def test_refused_move_reports_unread(self, graph: _Graph):
+        graph.is_read = True
+        graph.move_fail = 403
+        result = await _mark(mark_unread=True, move_to_folder="archive")
+        assert isinstance(result, Failed)
+        assert result.error.details["applied"] == ["unread"]
+
     async def test_mark_read_patches_the_read_state(self, graph: _Graph):
         result = await _mark(mark_read=True)
 
@@ -227,6 +311,19 @@ class TestTheMove:
 
         assert _code(result) == "OUTLOOK_FOLDER_NOT_FOUND"
         assert graph.sent("POST") == []
+        # #3959 review: the folder is found before anything is written.
+        assert graph.sent("PATCH") == []
+        assert graph.categories == []
+
+    async def test_a_refused_move_says_what_was_already_changed(self, graph: _Graph):
+        graph.move_fail = 403
+
+        result = await _mark(categories=["Processed by agent"], move_to_folder="archive")
+
+        assert _code(result) == "OUTLOOK_ACCESS_DENIED"
+        assert isinstance(result, Failed)
+        assert result.error.details["applied"] == ["categories"]
+        assert graph.categories == ["Processed by agent"]
 
 
 @pytest.mark.usefixtures("grant")
@@ -260,6 +357,18 @@ class TestTheMailbox:
 
 
 class TestTheGrant:
+    @pytest.mark.security
+    async def test_own_scope_cannot_write_through_the_organization_grant(
+        self, graph: _Graph, grant: MagicMock
+    ) -> None:
+        run = _dispatch(role=CUSTOM_ROLE)
+        restricted = replace(run.auth, role_perms=((Perm.MCP_MANAGE, Scope.OWN),))
+        with context.dispatching_as(replace(run, auth=restricted)):
+            result = await handle(None, OutlookMessageMarkInput(message_id=MESSAGE))
+        assert _code(result) == "OUTLOOK_MARK_NOT_ALLOWED"
+        grant.get_portal_grant.assert_not_awaited()
+        assert graph.requests == []
+
     async def test_a_read_only_grant_names_the_reconnect(self, graph: _Graph, grant: MagicMock):
         """Not a 403 from Graph: the step refuses before calling it, and says what fixes it."""
         grant.get_portal_grant.return_value = _grant(scopes=READ_SCOPES)
@@ -353,6 +462,7 @@ class TestTheFailures:
         assert _code(result) == code
         assert isinstance(result, Failed) and result.error.retryable is False
 
+    @pytest.mark.security
     async def test_nothing_secret_reaches_the_failure_or_the_log(
         self, graph: _Graph, caplog: pytest.LogCaptureFixture
     ):
