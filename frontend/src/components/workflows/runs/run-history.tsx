@@ -25,6 +25,7 @@ import { formatDateTime, formatRunDuration } from "@/lib/utils";
 import { RUN_HISTORY_PAGE } from "@/lib/workflows/runs-api";
 import type { WorkflowRunRead, WorkflowRunStatus } from "@/lib/workflows/types";
 
+import { CancelRunButton } from "./cancel-run-button";
 import { RunIdentity, RunSource } from "./run-reference";
 import { WorkflowRunStatusBadge, RUN_DOT } from "./run-status";
 
@@ -92,7 +93,7 @@ export function RunHistory({ workflowId }: { workflowId?: string }) {
   const [pageParam, setPage] = useUrlState("page");
   const page = Math.max(0, Number(pageParam ?? "0") || 0);
   const version = mode === null ? undefined : MODE_QUERY[mode];
-  const { runs, total, isLoading, error, refetch } = useRunHistory({
+  const { runs, total, isLoading, isPlaceholderData, error, refetch } = useRunHistory({
     workflowId,
     status: (status ?? undefined) as WorkflowRunStatus | undefined,
     ...version,
@@ -188,6 +189,14 @@ export function RunHistory({ workflowId }: { workflowId?: string }) {
       cell: (run) => money.runCost(run.spent_cost, run.cost_is_partial, locale),
       hideBelow: "md",
     },
+    {
+      key: "actions",
+      header: null,
+      align: "right",
+      // Rows kept on screen while another filter or page loads belong to the
+      // previous selection: no cancelling from them until the new rows arrive.
+      cell: (run) => (isPlaceholderData ? null : <CancelRunButton run={run} />),
+    },
   ];
 
   const filtered =
@@ -199,6 +208,8 @@ export function RunHistory({ workflowId }: { workflowId?: string }) {
       namedByPage
       title={t("runsTitle")}
       counted={isLoading ? null : error ? "" : t("runsCount", { count: total })}
+      // No runs and no filter: the empty state says so without a filter button over it.
+      empty={!isLoading && !error && total === 0 && !filtered}
       data-tour={workflowId === undefined ? "workflows-runs" : "workflow-run-history"}
       controls={
         <div className="flex flex-wrap items-center gap-2">
@@ -271,7 +282,6 @@ export function RunHistory({ workflowId }: { workflowId?: string }) {
       />
       <div className="mt-auto shrink-0 pt-4">
         <PaginationBar
-          showSinglePage
           page={page}
           pageSize={RUN_HISTORY_PAGE}
           total={total}

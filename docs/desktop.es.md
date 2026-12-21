@@ -1,5 +1,5 @@
 ---
-source_sha: "858eb18f25bc"
+source_sha: "2c72e247f6e2"
 ---
 
 # La app de escritorio { #the-desktop-app }
@@ -87,7 +87,7 @@ no son un requisito para elegir la conexión.
 
 Al conectar la aplicación de escritorio, puedes pegar el enlace original de invitación en lugar de solo la dirección del servidor. La aplicación se conecta al servidor del enlace y abre la invitación, conservando el destino durante el inicio de sesión. No acepta la invitación automáticamente ni guarda su token en los ajustes nativos. La revisión opcional de conexión espera a que termine la invitación.
 
-El inicio nativo admite inglés, polaco, alemán, turco, neerlandés, portugués de Brasil ucraniano y vietnamita. La consola admite además
+El inicio nativo admite inglés, polaco, alemán, turco, neerlandés, portugués de Brasil ucraniano, vietnamita, chino simplificado y chino tradicional. La consola admite además
 francés. La elección
 se pasa a la consola; el idioma guardado en una cuenta existente sigue teniendo
 prioridad. La instalación local pide un nombre de espacio; un nombre de organización
@@ -543,7 +543,9 @@ Lo que ocurre, en orden:
    donde puede leer la cookie httpOnly con una invitación preparada y adjuntarla.
 2. La ventana ve entonces una navegación al `/api/v1/oauth/<provider>/login` del
    _despliegue_, la pasa al navegador del sistema con `client=desktop` y un
-   `desktop_nonce` recién generado y no la sigue.
+   `desktop_nonce` recién generado y no la sigue. Cuando la API y la consola usan
+   orígenes distintos, la aplicación de escritorio obtiene de la consola el
+   origen de la API pública del despliegue.
 3. Inicias sesión allí, en un navegador de verdad con tus contraseñas, tus
    extensiones y el segundo factor que uses.
 4. El callback del despliegue ve que este intento era de escritorio - anotado en

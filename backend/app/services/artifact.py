@@ -26,6 +26,7 @@ import json
 import logging
 import re
 import secrets
+import unicodedata
 import weakref
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -63,7 +64,7 @@ from app.core.security import (
     verify_password,
     verify_special_token,
 )
-from app.db.locks import LOCK_NOT_AVAILABLE
+from app.db.locks import LOCK_NOT_AVAILABLE, LockScope, hold_subject
 from app.db.models.artifact import (
     SERVED_STATES,
     Artifact,
@@ -85,6 +86,7 @@ from app.repositories import (
     agent_run_repo,
     artifact_repo,
     artifact_share_request_repo,
+    custom_role_repo,
     group_repo,
     member_repo,
     organization_repo,
@@ -93,6 +95,7 @@ from app.repositories import (
     virtual_table_repo,
 )
 from app.repositories import app_task as app_task_repo
+from app.schemas.app_task import AppTaskRead, AutomaticAppTaskCreate, ProjectFiling
 from app.schemas.artifact import (
     ActionDisclosure,
     ActionRequest,
@@ -112,6 +115,7 @@ from app.schemas.artifact import (
     ArtifactData,
     ArtifactDetail,
     ArtifactDisclosure,
+    ArtifactForm,
     ArtifactList,
     ArtifactOwnerUpdate,
     ArtifactPublicLinkRead,
@@ -124,6 +128,8 @@ from app.schemas.artifact import (
     ArtifactView,
     BindingDisclosure,
     PublicArtifactRead,
+    PublicExecution,
+    PublicFormSubmission,
     StoredBinding,
     WorkflowLogBinding,
     WorkflowLogBindingRead,
@@ -131,14 +137,9 @@ from app.schemas.artifact import (
     WorkflowLogParts,
     stored_binding,
 )
-from app.services import app_agent_actions, artifact_actions, rate_limit
-from app.services.access import (
-    ARTIFACT,
-    accessible_ids,
-    member_context,
-    resolve_access,
-    visible_resource_ids,
-)
+from app.schemas.workflow_exposure import WorkflowFormSubmission, WorkflowFormSubmitted
+from app.services import app_agent_actions, artifact_actions, public_app, rate_limit
+from app.services.access import ARTIFACT, accessible_ids, resolve_access, visible_resource_ids
 from app.services.app_task import AppTaskService
 from app.services.artifact_bindings import (
     KEPT,
@@ -205,9 +206,12 @@ from app.services.artifact_requests import (
     void_all,
     widens,
 )
+from app.services.authz import PrincipalService
+from app.services.authz.policies import can_create_run_artifact
 from app.services.file_storage import delete_files_best_effort, get_file_storage
+from app.services.member_directory import visible_member_emails
 from app.services.notifications import NotificationService
-from app.services.project import ProjectService
+from app.services.project import ProjectService, project_path
 from app.services.resource_usage import groups_sharing, shared_with_group
 from app.services.sharing import ShareChange
 from app.services.virtual_tables import ReadDeadline, TableSource, VirtualTableService
@@ -393,6 +397,10 @@ Kept as a file of its own so `frontend/src/lib/artifact-data-bridge.test.ts` can
 it in jsdom; it is not in :data:`ARTIFACT_LIBRARY`, so it is never served by name.
 """
 
+_VISITOR_BRIDGE = (
+    Path(__file__).resolve().parent.parent / "core" / "catalog" / "public_app.js"
+).read_text("utf-8")
+
 _SCRIPT_ESCAPES = {
     "<": "\\u003c",
     ">": "\\u003e",
@@ -427,6 +435,7 @@ def platform_script(
     names: Sequence[str] = (),
     initial: Mapping[str, AnyBindingData] | None = None,
     actions: bool = False,
+    form: bool = False,
 ) -> str:
     """What a served page gets before its own markup: the link bridge, then the data bridge.
 
@@ -441,10 +450,13 @@ def platform_script(
     object, whose `__proto__` key a script literal would take for a prototype), so
     the page has them on load. Nothing else from the database is written in.
 
-    `actions` is true only for the page viewer's address (the member token's `acts`): then
-    `agenticos.run` asks the console, which asks the person, to start a declared workflow.
-    Everywhere else - public pages, embeds, previews, thumbnails - `run` rejects at once
-    and posts nothing.
+    With `actions`, `agenticos.run` asks the console for a member action or the
+    trusted public host for one explicitly approved visitor workflow. The server
+    rechecks the grant for every run. Viewer-only links never send these requests.
+
+    `form` is true only for a public link's or an embed's address of a version that
+    declares a form: then `agenticos.submit` asks the frame's parent - the public page or
+    the embed document - to send values to it. Everywhere else it rejects at once.
     """
     if nonce is None:
         return base_platform_script()
@@ -453,6 +465,7 @@ def platform_script(
         "live": live,
         "names": list(names),
         "actions": actions,
+        "form": form,
     }
     if initial is not None:
         page_config["initial"] = [
@@ -619,8 +632,15 @@ def content_security_policy(
     )
 
 
-def embed_security_policy(*, nonce: str, embed_origins: Sequence[str]) -> str:
-    """The policy of the embed document: its own script, the page's frame, those framers."""
+def embed_security_policy(
+    *, nonce: str, embed_origins: Sequence[str], interactive: bool = False, form: bool = False
+) -> str:
+    """Allow a same-origin request for a visitor task or a declared public form.
+
+    Only an interactive task needs the console to frame this host directly.
+    """
+    if interactive:
+        embed_origins = [settings.FRONTEND_URL.rstrip("/"), *embed_origins]
     frame_ancestors = " ".join(embed_origins) if embed_origins else "'none'"
     return "; ".join(
         [
@@ -629,7 +649,7 @@ def embed_security_policy(*, nonce: str, embed_origins: Sequence[str]) -> str:
             "style-src 'unsafe-inline'",
             f"frame-src {_content_origin()}",
             "img-src data:",
-            "connect-src 'none'",
+            "connect-src 'self'" if interactive or form else "connect-src 'none'",
             "form-action 'none'",
             "base-uri 'none'",
             f"frame-ancestors {frame_ancestors}",
@@ -701,6 +721,50 @@ def valid_name(name: str) -> bool:
     return re.fullmatch(NAME_PATTERN, name) is not None
 
 
+def name_from_title(title: str) -> str:
+    """An app name made from a title: lower case, accents dropped, words joined by hyphens.
+
+    `"Flight lab · How a plane turns"` is `flight-lab-how-a-plane-turns`; a title
+    with nothing to keep is `visual`.
+    """
+    plain = unicodedata.normalize("NFKD", title.replace("ł", "l").replace("Ł", "L"))
+    plain = "".join(char for char in plain if not unicodedata.combining(char))
+    slug = re.sub(r"[^a-z0-9]+", "-", plain.lower()).strip("-")
+    return slug[:64].rstrip("-") or "visual"
+
+
+async def free_name(
+    db: AsyncSession, *, organization_id: UUID, agent_id: UUID, run_id: UUID | None, title: str
+) -> str:
+    """A name for a new app of this agent, made from its title and not one it has yet.
+
+    `-2`, `-3` and on are added until the name is free in the environment the run
+    answered from, so saving a second drawing with the same title makes a second
+    app rather than a new version of somebody's first. The agent's names stay
+    locked until the caller's transaction ends, so two saves running together
+    cannot both find the same name free (#3959 review).
+    """
+    await hold_subject(db, LockScope.ARTIFACT_NAMES_PER_AGENT, agent_id)
+    base = name_from_title(title)
+    environment_id = await _environment_of_run(
+        db, run_id=run_id, organization_id=organization_id, agent_id=agent_id
+    )
+    number = 1
+    while True:
+        suffix = "" if number == 1 else f"-{number}"
+        name = base[: 64 - len(suffix)].rstrip("-") + suffix
+        taken = await artifact_repo.get_by_identity(
+            db,
+            organization_id=organization_id,
+            agent_id=agent_id,
+            environment_id=environment_id,
+            name=name,
+        )
+        if taken is None:
+            return name
+        number += 1
+
+
 def publish_problem(*, name: str, media_type: ArtifactMediaType, data: bytes) -> str | None:
     """Why this publication would be refused, in words the model can act on.
 
@@ -754,6 +818,10 @@ class PublishedArtifact:
     actions: list[ActionDisclosure] | str = field(default_factory=list)
     """The workflows the version declares, in words; :data:`~app.services.artifact_actions.KEPT`
     for ones carried from the previous version."""
+    form: str | None = None
+    """The name of the workflow the version's public link submits to;
+    :data:`~app.services.artifact_actions.KEPT` for one carried from the previous version,
+    `None` for none."""
     consent: ConsentState = ConsentState.NOT_NEEDED
     """Where the version's data stands with the page's owner, as a person reads it."""
     audience_version: int | None = None
@@ -781,6 +849,18 @@ class ServedArtifact:
 
     document: bytes
     embed_origins: list[str]
+
+
+@dataclass(frozen=True)
+class EmbedForm:
+    """What the embed document needs to send its page's values to the page's form."""
+
+    page_nonce: str
+    """The nonce of the framed page's address, which its `submit` requests carry."""
+    version: int
+    """The version the frame shows, so the values never reach a newer version's form."""
+    url: str
+    """The public link's form route, on the embed document's own origin."""
 
 
 @dataclass(frozen=True)
@@ -813,7 +893,12 @@ async def _load_version(version: ArtifactVersion, *, missing: str) -> bytes:
         raise NotFoundError(message=missing, details={"version_id": str(version.id)}) from None
 
 
-def _storage_path(artifact: Artifact, sha256: str, media_type: ArtifactMediaType) -> str:
+async def version_source_text(version: ArtifactVersion) -> str:
+    """Raw UTF-8 source for a version the caller has authorized for export."""
+    return (await _load_version(version, missing="This App version is unavailable")).decode("utf-8")
+
+
+def version_storage_path(artifact: Artifact, sha256: str, media_type: ArtifactMediaType) -> str:
     """Content-addressed under the artifact, so deleting the artifact is one prefix."""
     return f"{_prefix(artifact.organization_id, artifact.id)}{sha256}.{_EXTENSIONS[media_type]}"
 
@@ -883,6 +968,7 @@ async def publish(
     actions: Sequence[ActionRequest] | None = None,
     workflow_ids: Collection[UUID] = (),
     agent_ids: Collection[UUID] = (),
+    form: UUID | str | None = None,
 ) -> PublishedArtifact:
     """Publish from a run, on a short-lived session of its own. See :func:`publish_with`."""
     async with get_db_context() as db:
@@ -904,6 +990,7 @@ async def publish(
             actions=actions,
             workflow_ids=workflow_ids,
             agent_ids=agent_ids,
+            form=form,
         )
 
 
@@ -926,6 +1013,8 @@ async def publish_with(
     actions: Sequence[ActionRequest] | None = None,
     workflow_ids: Collection[UUID] = (),
     agent_ids: Collection[UUID] = (),
+    publisher: AuthContext | None = None,
+    form: UUID | str | None = None,
 ) -> PublishedArtifact:
     """Publish a page as a new version of the agent's artifact of this name.
 
@@ -981,10 +1070,19 @@ async def publish_with(
             member.
         workflow_ids: The workflows the agent's spec binds.
         agent_ids: The subagents the agent's spec names: the agents an action may run.
+        publisher: The request principal saving a chat visual. Apply its credential
+            scopes and grants to the actual target, including after an insert race.
+        form: The workflow whose Form trigger the page's public link may submit to,
+            by id or exact name; `None` keeps the current version's, `""` removes it.
+            It must be one of `workflow_ids`, runnable by the run's person, and start
+            from one open Form trigger (see
+            :func:`~app.services.artifact_actions.check_form`). Like actions, only a
+            run acting for a member declares or changes it.
 
     Raises:
-        AuthorizationError: The name belongs to an artifact this run's person
-            may not edit, the page is archived, or the page reads live data or
+        AuthorizationError: The member cannot create a new page through this run,
+            the name belongs to an artifact the member may not edit, the page
+            is archived, or the page reads live data or
             starts workflows and no member is behind the run (:data:`LIVE_PAGE`,
             :data:`~app.services.artifact_actions.LIVE_ACTIONS`). The message is
             written for the model.
@@ -1004,17 +1102,27 @@ async def publish_with(
         agent_id=agent_id,
         environment_id=environment_id,
         owner_user_id=owner_user_id,
+        run_person=run_person,
+        publisher=publisher,
         name=name,
         title=title or name,
     )
-    if not created and not await _may(db, artifact, owner_user_id, Perm.ARTIFACTS_EDIT):
-        raise AuthorizationError(
-            message=(
-                f"An app named {name!r} already exists for this agent, and it is not "
-                "one this run may change. Publish under a different name."
-            ),
-            details={"name": name},
+    if not created:
+        may_edit = (
+            await resolve_access(
+                db, publisher, artifact, Perm.ARTIFACTS_EDIT, resource_type=ARTIFACT
+            )
+            if publisher is not None
+            else await _may(db, artifact, owner_user_id, Perm.ARTIFACTS_EDIT)
         )
+        if not may_edit:
+            raise AuthorizationError(
+                message=(
+                    f"An app named {name!r} already exists for this agent, and it is not "
+                    "one this run may change. Publish under a different name."
+                ),
+                details={"name": name},
+            )
     if artifact.archived_at is not None:
         raise AuthorizationError(message=_archived_page(name), details={"name": name})
     latest = await artifact_repo.latest_version(db, artifact.id)
@@ -1027,7 +1135,7 @@ async def publish_with(
             details={"name": name, "version": latest.number if latest is not None else None},
         )
     person = (
-        await member_context(db, organization_id=organization_id, user_id=run_person)
+        await PrincipalService(db).for_member(organization_id=organization_id, user_id=run_person)
         if run_person is not None
         else None
     )
@@ -1048,6 +1156,15 @@ async def publish_with(
         allowed_agents=agent_ids,
         same_bytes=same_bytes,
     )
+    checked_form = await _checked_form(
+        db,
+        name=name,
+        requested=form,
+        person=person,
+        has_actions=latest is not None and bool(latest.actions),
+        organization_id=organization_id,
+        allowed=workflow_ids,
+    )
     checks = await check_bindings(
         db,
         requested=bindings,
@@ -1066,9 +1183,13 @@ async def publish_with(
     if logged and artifact.public_key is not None:
         raise BadRequestError(message=public_link_problem(logged), details={"name": name})
     kept_actions = latest.actions if latest is not None else []
+    kept_form = artifact_actions.form_rows(kept_actions)
+    # The form shares the column: each half is kept or replaced on its own.
     canonical_actions = (
-        artifact_actions.stored(checked_actions.actions) if actions is not None else kept_actions
-    )
+        artifact_actions.stored(checked_actions.actions)
+        if actions is not None
+        else [row for row in kept_actions if row not in kept_form]
+    ) + (artifact_actions.stored_form(checked_form.form) if form is not None else kept_form)
     if media_type == ArtifactMediaType.MARKDOWN:
         if effective:
             raise BadRequestError(message=_MARKDOWN_BINDINGS, details={"name": name})
@@ -1086,7 +1207,12 @@ async def publish_with(
     echoed_actions: list[ActionDisclosure] | str = (
         checked_actions.disclosures
         if actions is not None
-        else (artifact_actions.KEPT if kept_actions else [])
+        else (artifact_actions.KEPT if artifact_actions.actions_of(kept_actions) else [])
+    )
+    echoed_form = (
+        checked_form.disclosure
+        if form is not None
+        else (artifact_actions.KEPT if kept_form else None)
     )
     notes = [c.note for c in checks if c.note is not None]
     echo: dict[str, BindingDisclosure | WorkflowLogDisclosure | str] = {
@@ -1106,10 +1232,11 @@ async def publish_with(
             unchanged=True,
             bindings=echo,
             actions=echoed_actions,
+            form=echoed_form,
             notes=notes,
         )
 
-    path = _storage_path(artifact, sha256, media_type)
+    path = version_storage_path(artifact, sha256, media_type)
     await get_file_storage().save_at(path, data)
     if retitle:
         artifact = await artifact_repo.update(db, artifact=artifact, update_data=retitle)
@@ -1144,6 +1271,7 @@ async def publish_with(
             "query_fingerprint": digest,
             "actions": [a["workflow_id"] for a in canonical_actions if "workflow_id" in a],
             **_agent_actions_audited(canonical_actions),
+            **_form_audited(canonical_actions),
         },
     )
     await _audit_automatic_consent(
@@ -1157,6 +1285,7 @@ async def publish_with(
         unchanged=False,
         bindings=echo,
         actions=echoed_actions,
+        form=echoed_form,
         notes=notes,
     )
 
@@ -1201,6 +1330,41 @@ async def _checked_actions(
     return checked
 
 
+async def _checked_form(
+    db: AsyncSession,
+    *,
+    name: str,
+    requested: UUID | str | None,
+    person: AuthContext | None,
+    has_actions: bool,
+    organization_id: UUID,
+    allowed: Collection[UUID],
+) -> artifact_actions.FormChecked:
+    """The form a publish declares, checked; the empty outcome when it keeps or removes it.
+
+    Only a run acting for a member declares, changes or removes one, as for actions. A
+    run with nobody behind it that changes the bytes of a page with a form is already
+    refused by :func:`_checked_actions`, which counts the form among the page's actions.
+    """
+    if requested is None or (requested == "" and not has_actions):
+        return artifact_actions.FormChecked()
+    if person is None:
+        refusal = artifact_actions.LIVE_ACTIONS if has_actions else artifact_actions.NO_PERSON
+        raise AuthorizationError(message=refusal, details={"name": name})
+    if requested == "":
+        return artifact_actions.FormChecked()
+    checked = await artifact_actions.check_form(
+        db,
+        organization_id=organization_id,
+        requested=requested,
+        person=person,
+        allowed=allowed,
+    )
+    if checked.problem is not None:
+        raise BadRequestError(message=checked.problem, details={"name": name})
+    return checked
+
+
 def _binding_reads(
     version: ArtifactVersion | None,
 ) -> list[ArtifactBindingRead | WorkflowLogBindingRead]:
@@ -1228,8 +1392,8 @@ async def _owner(db: AsyncSession, artifact: Artifact, person: AuthContext) -> A
         return person
     if artifact.owner_user_id is None:
         return None
-    return await member_context(
-        db, organization_id=artifact.organization_id, user_id=artifact.owner_user_id
+    return await PrincipalService(db).for_member(
+        organization_id=artifact.organization_id, user_id=artifact.owner_user_id
     )
 
 
@@ -1447,18 +1611,21 @@ async def _served_to(
 ) -> Served:
     """The version a run's reader is served, as the console would serve them.
 
-    The owner by the shortcut :func:`_may` takes; anyone else with the role they hold
-    now. A `room` - a group chat everyone in it reads - is served what the page's
-    audience is.
+    Read from an active membership first, as :func:`_may` is: then the owner is
+    served the latest version, anyone else what the role they hold now allows. A
+    reader who is no longer an active member, owner or not, and a `room` - a group
+    chat everyone in it reads - are served what the page's audience is.
     """
     if room or user_id is None:
+        return await served(db, None, artifact, can_edit=False)
+    reader = await PrincipalService(db).for_member(
+        organization_id=artifact.organization_id, user_id=user_id
+    )
+    if reader is None:
         return await served(db, None, artifact, can_edit=False)
     if user_id == artifact.owner_user_id:
         latest = await artifact_repo.latest_version(db, artifact.id)
         return Served(version=latest, data=latest is not None, latest=True)
-    reader = await member_context(db, organization_id=artifact.organization_id, user_id=user_id)
-    if reader is None:
-        return await served(db, None, artifact, can_edit=False)
     can_edit = await resolve_access(
         db, reader, artifact, Perm.ARTIFACTS_EDIT, resource_type=ARTIFACT
     )
@@ -1646,8 +1813,8 @@ async def _preview_data(
         return {}, _PREVIEW_IN_A_ROOM
     if not has_person:
         return {}, _PREVIEW_NOBODY
-    person = await member_context(
-        db, organization_id=artifact.organization_id, user_id=reader_user_id
+    person = await PrincipalService(db).for_member(
+        organization_id=artifact.organization_id, user_id=reader_user_id
     )
     if person is None:
         return {}, _PREVIEW_NOBODY
@@ -1736,8 +1903,8 @@ async def list_for_run_with(
 
     The console's listing rule, read with the reader's membership now: their own
     pages, organization-wide ones and those shared with them, or all of them for a
-    role that reaches every page. A reader who is no longer an active member keeps
-    only their own, as :func:`_may` lets them open. In a `room` only
+    role that reaches every page. A reader who is no longer an active member is
+    listed nothing, their own pages included, as :func:`_may` opens them none. In a `room` only
     organization-wide pages are listed - a list read into a group chat never
     holds a page the reader reaches through their role, their ownership or a
     grant made to them alone; see :func:`room_may_see`.
@@ -1750,29 +1917,37 @@ async def list_for_run_with(
     environment_id = await _environment_of_run(
         db, run_id=run_id, organization_id=organization_id, agent_id=agent_id
     )
-    reader = await member_context(db, organization_id=organization_id, user_id=reader_user_id)
-    see_all, shared_ids = False, []
-    if reader is not None and not room:
+    reader = await PrincipalService(db).for_member(
+        organization_id=organization_id, user_id=reader_user_id
+    )
+    if reader is None:
+        return ArtifactListing(items=[], total=0)
+    view_scope, shared_ids = Scope.NONE, []
+    if not room:
         shared = await visible_resource_ids(
             db, reader, resource_type=ARTIFACT, perm=Perm.ARTIFACTS_VIEW
         )
-        see_all, shared_ids = shared is None, shared or []
+        view_scope, shared_ids = (
+            PrincipalService.scope_for(reader, Perm.ARTIFACTS_VIEW),
+            shared or [],
+        )
     items, total = await artifact_repo.list_for_agent(
         db,
         organization_id=organization_id,
         agent_id=agent_id,
         environment_id=environment_id,
         reader_id=reader_user_id,
-        member=reader is not None,
         room=room,
-        see_all=see_all,
+        view_scope=view_scope,
         shared_ids=shared_ids,
         limit=limit,
     )
     # A room is read by everyone in it, so it is served what the audience is.
     current = await served_many(db, None if room else reader, items)
     editor = (
-        await member_context(db, organization_id=organization_id, user_id=editor_user_id)
+        await PrincipalService(db).for_member(
+            organization_id=organization_id, user_id=editor_user_id
+        )
         if editor_user_id is not None
         else None
     )
@@ -1792,9 +1967,13 @@ async def list_for_run_with(
             public=item.public_key is not None,
             published_at=item.published_at,
             console_path=console_url_for(item.id, item.organization_id),
-            # The owner shortcut `_may` takes, before any role: a run for nobody
-            # still writes over a page nobody owns.
-            may_edit=item.owner_user_id == editor_user_id or item.id in editable,
+            # As `_may` decides: an active member owning the page, a run for
+            # nobody over a page nobody owns, or a role or grant.
+            may_edit=(
+                item.owner_user_id == editor_user_id
+                and (editor_user_id is None or editor is not None)
+            )
+            or item.id in editable,
         )
         for item in items
         if (version := current.get(item.id)) is not None
@@ -1809,8 +1988,10 @@ async def _locked_artifact(
     agent_id: UUID,
     environment_id: UUID | None,
     owner_user_id: UUID | None,
+    run_person: UUID | None,
     name: str,
     title: str,
+    publisher: AuthContext | None = None,
 ) -> tuple[Artifact, bool]:
     """The artifact to write to, locked, and whether this call created it.
 
@@ -1826,6 +2007,20 @@ async def _locked_artifact(
     )
     if existing is not None:
         return existing, False
+    if publisher is not None and not PrincipalService.holds(publisher, Perm.ARTIFACTS_CREATE):
+        raise AuthorizationError(
+            message="Saving a new app requires artifacts:create.",
+            details={"permission": Perm.ARTIFACTS_CREATE.value},
+        )
+    if run_person is not None:
+        member = await PrincipalService(db).for_member(
+            organization_id=organization_id, user_id=run_person
+        )
+        if not can_create_run_artifact(member):
+            raise AuthorizationError(
+                message="Creating an app through this run requires artifacts:create.",
+                details={"permission": Perm.ARTIFACTS_CREATE.value},
+            )
     try:
         async with db.begin_nested():
             created = await artifact_repo.create(
@@ -1935,8 +2130,10 @@ async def request_share_with(
         environment_id=environment_id,
         name=name,
     )
+    ctx = await PrincipalService(db).for_member(organization_id=organization_id, user_id=run_person)
     if (
         artifact is None
+        or ctx is None
         or artifact.archived_at is not None
         or (room and not room_may_see(artifact))
         or not await _may(db, artifact, run_person, Perm.ARTIFACTS_VIEW)
@@ -1948,12 +2145,6 @@ async def request_share_with(
     if not await _may(db, artifact, run_person, Perm.ARTIFACTS_EDIT):
         raise AuthorizationError(
             message=f"This run's person may open {name!r} but not change who it is shared with.",
-            details={"name": name},
-        )
-    ctx = await member_context(db, organization_id=organization_id, user_id=run_person)
-    if ctx is None:  # `_may` lets a page's owner through by id, member or not
-        raise AuthorizationError(
-            message=f"This run's person is no longer a member, so cannot share {name!r}.",
             details={"name": name},
         )
     changes: list[ShareChange] = []
@@ -2045,18 +2236,20 @@ async def _may(db: AsyncSession, artifact: Artifact, user_id: UUID | None, perm:
     """Whether a run acting for `user_id` may do `perm` to `artifact`.
 
     Its owner may, and so may anybody `resolve_access` gives `perm` - the rule a
-    person managing it in the console is held to. The role is read from an active
-    membership, so a departed or deactivated member's run keeps no reach, and a
-    run with nobody behind it reaches only an artifact that has nobody behind it
-    either.
+    person managing it in the console is held to. Both are read from an active
+    membership first, so a departed or deactivated member's run keeps no reach,
+    their own pages included. A run with nobody behind it reaches only an
+    artifact that has nobody behind it either.
     """
-    if artifact.owner_user_id == user_id:
-        return True
     if user_id is None:
-        return False
-    ctx = await member_context(db, organization_id=artifact.organization_id, user_id=user_id)
+        return artifact.owner_user_id is None
+    ctx = await PrincipalService(db).for_member(
+        organization_id=artifact.organization_id, user_id=user_id
+    )
     if ctx is None:
         return False
+    if artifact.owner_user_id == user_id:
+        return True
     return await resolve_access(db, ctx, artifact, perm, resource_type=ARTIFACT)
 
 
@@ -2123,6 +2316,7 @@ async def _published(
     bindings: dict[str, BindingDisclosure | WorkflowLogDisclosure | str],
     actions: list[ActionDisclosure] | str,
     notes: list[str],
+    form: str | None = None,
 ) -> PublishedArtifact:
     consent = ConsentState.NOT_NEEDED
     audience: ArtifactVersion | None = version
@@ -2145,6 +2339,7 @@ async def _published(
         public=artifact.public_key is not None,
         bindings=bindings,
         actions=actions,
+        form=form,
         consent=consent,
         audience_version=audience.number if audience is not None else None,
         owner_name=owner,
@@ -2187,6 +2382,7 @@ def _view(
     public_key: str | None = None,
     password_hash: str | None = None,
     awaiting_consent: bool = False,
+    form: bool = False,
 ) -> ArtifactView:
     """A signed address for one version's bytes, valid for `ARTIFACT_VIEW_TTL_SECONDS`.
 
@@ -2222,6 +2418,7 @@ def _view(
         awaiting_consent=awaiting_consent,
         bindings=len(version.bindings),
         actions_enabled=actions,
+        form_enabled=form,
     )
 
 
@@ -2248,6 +2445,7 @@ def render(
     live: bool,
     initial: Mapping[str, AnyBindingData] | None = None,
     actions: bool = False,
+    form: bool = False,
 ) -> bytes:
     """The document a frame shows: HTML as written, Markdown rendered into a page.
 
@@ -2258,7 +2456,9 @@ def render(
         body = _MARKDOWN.render(data.decode("utf-8"))
         data = _MARKDOWN_PAGE.format(title=escape(title), body=body).encode("utf-8")
     names = [binding["name"] for binding in version.bindings]
-    script = platform_script(nonce=nonce, live=live, names=names, initial=initial, actions=actions)
+    script = platform_script(
+        nonce=nonce, live=live, names=names, initial=initial, actions=actions, form=form
+    )
     return with_platform_script(data, script)
 
 
@@ -2278,13 +2478,104 @@ async def library_file(name: str) -> tuple[bytes, str]:
     return data, media_type
 
 
-def _embed_document(*, nonce: str, title: str, frame_url: str | None, public_url: str) -> bytes:
+_EMBED_FORM_SCRIPT = """
+  // The page's form: values go to this link's form route, never anywhere the page
+  // names, and the visitor reads what was sent. One at a time; the page hears a code.
+  var form = __FORM__;
+  var sent = document.getElementById("sent");
+  var sentText = document.getElementById("sent-text");
+  var sending = false;
+  document.getElementById("sent-close").addEventListener("click", function () {
+    sent.hidden = true;
+  });
+  function described(values) {
+    return Object.keys(values).map(function (key) {
+      var value = values[key];
+      return key + ": " + (typeof value === "string" ? value : JSON.stringify(value));
+    }).join(", ");
+  }
+  function outcome(status, body) {
+    if (status === 201) return { status: "sent" };
+    if (status === 422) {
+      var details = body && body.error && body.error.details;
+      var problems = details && Array.isArray(details.problems) ? details.problems : [];
+      return {
+        status: "invalid_input",
+        problems: problems.map(function (item) {
+          return { field: String(item && item.field), kind: String(item && item.type) };
+        })
+      };
+    }
+    if (status === 429) return { status: "rate_limited" };
+    if (status === 403 || status === 404) return { status: "unavailable" };
+    return { status: "failed" };
+  }
+  window.addEventListener("message", function (event) {
+    if (event.source !== frame.contentWindow) return;
+    var data = event.data;
+    if (!data || data.type !== "agenticos:submit" || data.n !== form.n) return;
+    if (typeof data.id !== "string") return;
+    function reply(result) {
+      frame.contentWindow.postMessage(
+        Object.assign({ type: "agenticos:submit-result", n: form.n, id: data.id }, result), "*"
+      );
+    }
+    var values = data.values;
+    if (sending) return reply({ status: "busy" });
+    if (!values || typeof values !== "object" || Array.isArray(values)) {
+      return reply({ status: "invalid_input" });
+    }
+    var what, payload;
+    try {
+      what = described(values);
+      payload = JSON.stringify({ version: form.version, values: values });
+    } catch (error) {
+      return reply({ status: "invalid_input" });
+    }
+    sending = true;
+    sentText.textContent = "Sending: " + what;
+    sent.hidden = false;
+    fetch(form.url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: payload,
+      credentials: "omit",
+      cache: "no-store"
+    }).then(function (response) {
+      return response.json().catch(function () { return null; }).then(function (body) {
+        return outcome(response.status, body);
+      });
+    }, function () {
+      return { status: "failed" };
+    }).then(function (result) {
+      sending = false;
+      sentText.textContent = (result.status === "sent" ? "Sent: " : "Not sent: ") + what;
+      reply(result);
+    });
+  });
+"""
+"""What the embed document adds for a page that declares a form: `__FORM__` is its config."""
+
+
+def _embed_document(
+    *,
+    nonce: str,
+    title: str,
+    frame_url: str | None,
+    public_url: str,
+    form: EmbedForm | None = None,
+) -> bytes:
     """The embed page: the artifact in a sandboxed frame, and a bar for its links.
 
     Without a frame URL it says the page opens on its own address instead - a link
     behind a password cannot be typed into somebody else's site. Nor does it carry
     the page's title then: the embed address answers anyone who has the key, and a
     title is often exactly what the password was meant to keep - a client's name.
+
+    With a `form`, the document also answers its page's `submit`: it posts the values to
+    the public link's form route on its own origin, one request at a time, shows the
+    visitor in a second bar what was sent and how it went, and tells the page a short
+    code. Only a request from its own frame under the page's nonce is taken.
     """
     safe_title = escape(title) if frame_url is not None else "Protected page"
     if frame_url is None:
@@ -2300,6 +2591,19 @@ def _embed_document(*, nonce: str, title: str, frame_url: str | None, public_url
             '<a id="open" target="_blank" rel="noopener noreferrer">Open</a>'
             '<button id="cancel" type="button">Cancel</button></div>'
         )
+        if form is not None:
+            body += (
+                '<div id="sent" role="status" hidden><span id="sent-text"></span>'
+                '<button id="sent-close" type="button">Close</button></div>'
+            )
+    form_script = (
+        _EMBED_FORM_SCRIPT.replace(
+            "__FORM__",
+            _script_json({"n": form.page_nonce, "version": form.version, "url": form.url}),
+        )
+        if form is not None
+        else ""
+    )
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -2314,8 +2618,11 @@ iframe {{ border: 0; width: 100%; height: 100%; display: block; }}
 #bar {{ position: fixed; left: 0; right: 0; bottom: 0; display: flex; gap: 0.5rem;
   align-items: center; padding: 0.5rem 0.75rem; background: Canvas; color: CanvasText;
   border-top: 1px solid color-mix(in srgb, CanvasText 20%, transparent); }}
-#bar span {{ flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
-#bar[hidden] {{ display: none; }}
+#bar span, #sent span {{ flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+#bar[hidden], #sent[hidden] {{ display: none; }}
+#sent {{ position: fixed; left: 0; right: 0; bottom: 0; display: flex; gap: 0.5rem;
+  align-items: center; padding: 0.5rem 0.75rem; background: Canvas; color: CanvasText;
+  border-top: 1px solid color-mix(in srgb, CanvasText 20%, transparent); }}
 </style></head><body>
 {body}
 <script nonce="{nonce}">(function () {{
@@ -2339,9 +2646,16 @@ iframe {{ border: 0; width: 100%; height: 100%; display: block; }}
   }});
   open.addEventListener("click", function () {{ bar.hidden = true; }});
   document.getElementById("cancel").addEventListener("click", function () {{ bar.hidden = true; }});
+{form_script}
 }})();</script>
 </body></html>
 """.encode()
+
+
+def _form_audited(actions: Sequence[dict[str, str]]) -> dict[str, str]:
+    """The workflow a published version's public link may submit to, when it declares one."""
+    form = artifact_actions.form_of(actions)
+    return {"form_workflow_id": str(form.form_workflow_id)} if form is not None else {}
 
 
 def _agent_actions_audited(actions: Sequence[dict[str, str]]) -> dict[str, list[str]]:
@@ -2520,6 +2834,18 @@ class ArtifactService:
                 self.db, artifact_id=artifact.id, user_id=ctx.user_id
             ),
             public_link=ArtifactPublicLinkRead(
+                execution_choices=await public_app.choices(self.db, ctx, artifact)
+                if can_edit
+                else [],
+                execution=PublicExecution.model_validate(
+                    {
+                        k: v
+                        for k, v in artifact.public_execution.items()
+                        if k in PublicExecution.model_fields
+                    }
+                )
+                if can_edit and artifact.public_execution
+                else None,
                 expires_at=artifact.public_expires_at,
                 pinned_version_id=pinned.id if pinned is not None else None,
                 pinned_version=artifact.public_version_number,
@@ -2577,7 +2903,8 @@ class ArtifactService:
             may_confirm=confirms,
             may_withdraw=can_edit and as_themselves(ctx),
             may_enable_auto_consent=owner and as_themselves(ctx),
-            may_disable_auto_consent=owner or ctx.scope_for(Perm.ARTIFACTS_EDIT) is Scope.ALL,
+            may_disable_auto_consent=owner
+            or PrincipalService.scope_for(ctx, Perm.ARTIFACTS_EDIT) is Scope.ALL,
         )
 
     @staticmethod
@@ -2608,12 +2935,12 @@ class ArtifactService:
             updated_at=artifact.updated_at,
         )
 
-    async def _visibility(self, ctx: AuthContext) -> tuple[bool, list[UUID]]:
-        """Whether the caller's role reaches every artifact, and which ones are shared with it."""
+    async def _visibility(self, ctx: AuthContext) -> tuple[Scope, list[UUID]]:
+        """The caller's artifact view scope and explicit grants."""
         shared = await visible_resource_ids(
             self.db, ctx, resource_type=ARTIFACT, perm=Perm.ARTIFACTS_VIEW
         )
-        return shared is None, [] if shared is None else shared
+        return PrincipalService.scope_for(ctx, Perm.ARTIFACTS_VIEW), shared or []
 
     async def list_readable(
         self,
@@ -2644,7 +2971,7 @@ class ArtifactService:
         """
         if project_id is not None:
             await ProjectService(self.db).get(ctx, project_id)
-        see_all, grant_ids = await self._visibility(ctx)
+        view_scope, grant_ids = await self._visibility(ctx)
         edit_ids = (
             await visible_resource_ids(
                 self.db, ctx, resource_type=ARTIFACT, perm=Perm.ARTIFACTS_EDIT
@@ -2652,7 +2979,7 @@ class ArtifactService:
             if include_archived
             else None
         )
-        if shared_with_me and see_all:
+        if shared_with_me and view_scope is Scope.ALL:
             grant_ids = await resource_grant_repo.list_shared_ids(
                 self.db,
                 organization_id=ctx.organization_id,
@@ -2663,11 +2990,11 @@ class ArtifactService:
             self.db,
             organization_id=ctx.organization_id,
             user_id=ctx.subject_id,
-            see_all=see_all,
+            view_scope=view_scope,
             shared_ids=grant_ids,
             shared_with_me=shared_with_me,
             include_archived=include_archived,
-            edit_scope=ctx.scope_for(Perm.ARTIFACTS_EDIT),
+            edit_scope=PrincipalService.scope_for(ctx, Perm.ARTIFACTS_EDIT),
             edit_ids=edit_ids,
             search=search,
             agent_id=agent_id,
@@ -2682,13 +3009,23 @@ class ArtifactService:
         groups = await groups_sharing(
             self.db, ctx, resource_type=ARTIFACT, resource_ids=[item.id for item in items]
         )
+        departments = await groups_sharing(
+            self.db,
+            ctx,
+            resource_type=ARTIFACT,
+            resource_ids=[key for key, names in groups.items() if names],
+            member_only=True,
+        )
         names = await artifact_repo.environment_names(
             self.db, sorted({item.environment_id for item in items if item.environment_id})
         )
         return ArtifactList(
             items=[
                 self._read(item, current.get(item.id), names).model_copy(
-                    update={"shared_groups": groups[item.id]}
+                    update={
+                        "shared_groups": groups[item.id],
+                        "my_departments": departments.get(item.id, []),
+                    }
                 )
                 for item in items
             ],
@@ -2697,12 +3034,12 @@ class ArtifactService:
 
     async def publishing_agents(self, ctx: AuthContext) -> ArtifactAgentList:
         """The agents behind the artifacts this caller may open - the list's agent filter."""
-        see_all, grant_ids = await self._visibility(ctx)
+        view_scope, grant_ids = await self._visibility(ctx)
         agents = await artifact_repo.publishing_agents(
             self.db,
             organization_id=ctx.organization_id,
             user_id=ctx.subject_id,
-            see_all=see_all,
+            view_scope=view_scope,
             shared_ids=grant_ids,
         )
         return ArtifactAgentList(
@@ -2750,11 +3087,54 @@ class ArtifactService:
         )
         return await served(self.db, ctx, artifact, can_edit=can_edit)
 
+    async def _filing_action(self, ctx: AuthContext, artifact: Artifact, workflow_id: UUID) -> str:
+        view = await self._served(ctx, artifact)
+        if view.version is not None:
+            actions = await artifact_actions.viewer_actions(self.db, ctx, view.version)
+            for action in actions:
+                if action.workflow_id == workflow_id and any(
+                    field.type in ("file", "files") for field in action.fields
+                ):
+                    return action.name
+        raise BadRequestError(message="Select a current workflow action with a file input")
+
+    async def automatic_task(
+        self, ctx: AuthContext, artifact_id: UUID, data: AutomaticAppTaskCreate
+    ) -> AppTaskRead:
+        """Create a task only for a destination the authenticated caller just reviewed."""
+        artifact = await self.get(ctx, artifact_id)
+        workflow = await self._filing_action(ctx, artifact, data.workflow_id)
+        configured = (artifact.task_destinations or {}).get(str(data.workflow_id))
+        if configured != data.destination.model_dump(mode="json"):
+            raise BadRequestError(
+                message="The App destination changed. Reload and confirm it again."
+            )
+        return await AppTaskService(self.db).automatic(ctx, artifact, data, workflow)
+
     async def update(
         self, ctx: AuthContext, artifact_id: UUID, data: ArtifactUpdate
     ) -> ArtifactDetail:
-        """Retitle an artifact. Its content is the agent's to change, by republishing."""
+        """Update title or authenticated workflow filing preferences without changing page content."""
         artifact = await self.get(ctx, artifact_id, perm=Perm.ARTIFACTS_EDIT)
+        if data.filing is not None:
+            rule = data.filing
+            await self._filing_action(ctx, artifact, rule.workflow_id)
+            if rule.destination is not None:
+                await ProjectService(self.db).get(
+                    ctx, rule.destination.project_id, perm=Perm.PROJECTS_USE
+                )
+                project_path(rule.destination.root)
+            locked = await artifact_repo.lock(self.db, artifact.id)
+            if locked is None:
+                raise NotFoundError(message="App not found")
+            destinations = dict(locked.task_destinations or {})
+            if rule.destination is None:
+                destinations.pop(str(rule.workflow_id), None)
+            else:
+                destinations[str(rule.workflow_id)] = rule.destination.model_dump(mode="json")
+            artifact = await artifact_repo.update(
+                self.db, artifact=locked, update_data={"task_destinations": destinations}
+            )
         if data.title is not None:
             artifact = await artifact_repo.update(
                 self.db, artifact=artifact, update_data={"title": data.title}
@@ -2812,7 +3192,12 @@ class ArtifactService:
                 details={"artifact_id": artifact_id, "version_id": version_id},
             )
         bindings = await self._reresolved(ctx, locked, _bindings_of(source))
-        await self._recheck_actions(ctx, locked, artifact_actions.actions_of(source.actions))
+        await self._recheck_actions(
+            ctx,
+            locked,
+            artifact_actions.actions_of(source.actions),
+            artifact_actions.form_of(source.actions),
+        )
         version = await _append_version(
             self.db,
             locked,
@@ -2847,15 +3232,20 @@ class ArtifactService:
         return await self._detail(ctx, locked, can_edit=True)
 
     async def _recheck_actions(
-        self, ctx: AuthContext, artifact: Artifact, stored: list[ArtifactAction]
+        self,
+        ctx: AuthContext,
+        artifact: Artifact,
+        stored: list[ArtifactAction],
+        form: ArtifactForm | None = None,
     ) -> None:
-        """Refuse a restore whose actions the agent's spec or the caller no longer allows.
+        """Refuse a restore whose actions or form the agent's spec or the caller no longer
+        allows.
 
         The allowlist is the workflows bound in the Workflows capability of the spec the
         page's agent runs now in the page's environment; an agent or spec that is gone
         refuses the restore.
         """
-        if not stored:
+        if not stored and form is None:
             return
         from app.agents.capabilities.workflows import workflow_ids_of
 
@@ -2876,6 +3266,16 @@ class ArtifactService:
             allowed=frozenset(workflow_ids_of(spec)),
             allowed_agents=app_agent_actions.subagent_ids(spec),
         )
+        if form is not None:
+            problem = await artifact_actions.reresolve_form(
+                self.db,
+                form,
+                organization_id=artifact.organization_id,
+                person=ctx,
+                allowed=frozenset(workflow_ids_of(spec)),
+            )
+            if problem is not None:
+                problems.append(problem)
         if problems:
             raise AuthorizationError(
                 message=f"{' '.join(problems)} So this version can't be restored with its actions.",
@@ -2986,7 +3386,10 @@ class ArtifactService:
         artifact = await artifact_repo.update(
             self.db,
             artifact=artifact,
-            update_data={"public_key": secrets.token_urlsafe(_PUBLIC_KEY_BYTES)},
+            update_data={
+                "public_key": secrets.token_urlsafe(_PUBLIC_KEY_BYTES),
+                "public_execution": None,
+            },
         )
         await record_audit(
             self.db,
@@ -3045,6 +3448,25 @@ class ArtifactService:
             update["embed_origins"] = normalise_embed_origins(changes["embed_origins"])
             if set(update["embed_origins"]) - set(artifact.embed_origins or []):
                 widened = PublicDataVoid.ORIGIN_ADDED
+        # Replacing the audience or pin always needs a new, explicit review.
+        if "execution" in changes:
+            if update:
+                raise refused_field(
+                    "execution", "Save link settings separately before reviewing execution."
+                )
+            locked = await artifact_repo.lock(self.db, artifact.id)
+            if locked is None:
+                raise NotFoundError(message="App not found")
+            artifact = locked
+            update["public_execution"] = (
+                (await public_app.authorize(self.db, ctx, artifact, data.execution)).model_dump(
+                    mode="json"
+                )
+                if data.execution
+                else None
+            )
+        elif update:
+            update["public_execution"] = None
         if update:
             artifact = await artifact_repo.update(self.db, artifact=artifact, update_data=update)
             if widened is not None:
@@ -3103,7 +3525,12 @@ class ArtifactService:
         if artifact.public_key is None:
             return artifact
         artifact = await artifact_repo.update(
-            self.db, artifact=artifact, update_data={"public_key": None}
+            self.db,
+            artifact=artifact,
+            update_data={
+                "public_key": None,
+                "public_execution": None,
+            },
         )
         await record_audit(
             self.db,
@@ -3252,7 +3679,7 @@ class ArtifactService:
         bindings = _bindings_of(version)
         problem, sources = await self.tables_for_words(ctx, artifact, bindings)
         log_parts = await self.log_words(ctx, artifact, bindings)
-        people, groups = await self._grantees(artifact)
+        people, groups = await self._grantees(ctx, artifact)
         shown = {
             binding.name: binding
             for binding in bindings
@@ -3274,7 +3701,15 @@ class ArtifactService:
             visibility=artifact.visibility,
             people=people,
             groups=groups,
-            roles=list(PAGE_ROLES),
+            roles=[
+                *PAGE_ROLES,
+                *await custom_role_repo.names_holding(
+                    self.db,
+                    artifact.organization_id,
+                    permission=Perm.ARTIFACTS_VIEW.value,
+                    scopes=[Scope.ALL.value],
+                ),
+            ],
             problem=problem,
         )
 
@@ -3285,8 +3720,8 @@ class ArtifactService:
         owner may view it - or, for what the owner no longer may, as `ctx` does. One neither
         may view is left out: its name is not for them."""
         owner = (
-            await member_context(
-                self.db, organization_id=artifact.organization_id, user_id=artifact.owner_user_id
+            await PrincipalService(self.db).for_member(
+                organization_id=artifact.organization_id, user_id=artifact.owner_user_id
             )
             if artifact.owner_user_id is not None
             else None
@@ -3312,8 +3747,8 @@ class ArtifactService:
         The first part is why it cannot be confirmed: the owner is gone or can't read a table.
         """
         owner = (
-            await member_context(
-                self.db, organization_id=artifact.organization_id, user_id=artifact.owner_user_id
+            await PrincipalService(self.db).for_member(
+                organization_id=artifact.organization_id, user_id=artifact.owner_user_id
             )
             if artifact.owner_user_id is not None
             else None
@@ -3326,28 +3761,26 @@ class ArtifactService:
             sources = {**mine, **sources}
         return problem, sources
 
-    async def _grantees(self, artifact: Artifact) -> tuple[list[str], list[str]]:
-        """The addresses of the people and the names of the groups the page is shared with."""
+    async def _grantees(self, ctx: AuthContext, artifact: Artifact) -> tuple[list[str], list[str]]:
+        """List every grant for consent, using account IDs when the directory is private."""
         grants = await resource_grant_repo.list_for_resource(
             self.db,
             organization_id=artifact.organization_id,
             resource_type=ARTIFACT.key,
             resource_id=artifact.id,
         )
-        emails = await member_repo.get_emails_for_users(
-            self.db,
-            organization_id=artifact.organization_id,
-            user_ids=[grant.subject_user_id for grant in grants if grant.subject_user_id],
-        )
+        user_ids = [grant.subject_user_id for grant in grants if grant.subject_user_id]
+        if PrincipalService.holds(ctx, Perm.MEMBERS_VIEW):
+            emails = await visible_member_emails(self.db, ctx, user_ids=user_ids)
+            people = sorted(email for email in emails.values() if email is not None)
+        else:
+            people = sorted(str(user_id) for user_id in user_ids)
         names = await group_repo.get_names(
             self.db,
             organization_id=artifact.organization_id,
             group_ids=[grant.subject_group_id for grant in grants if grant.subject_group_id],
         )
-        return (
-            sorted(email for email in emails.values() if email is not None),
-            sorted(names.values()),
-        )
+        return people, sorted(names.values())
 
     async def confirm_data(
         self,
@@ -3398,8 +3831,8 @@ class ArtifactService:
                 details={"artifact_id": artifact.id, "version_id": version.id},
             )
         owner = (
-            await member_context(
-                self.db, organization_id=artifact.organization_id, user_id=artifact.owner_user_id
+            await PrincipalService(self.db).for_member(
+                organization_id=artifact.organization_id, user_id=artifact.owner_user_id
             )
             if artifact.owner_user_id is not None
             else None
@@ -3518,7 +3951,9 @@ class ArtifactService:
                 message="Only the page's owner, signed in as themselves, can turn this on.",
                 details={"artifact_id": artifact.id},
             )
-        if not data.enabled and not (owner or ctx.scope_for(Perm.ARTIFACTS_EDIT) is Scope.ALL):
+        if not data.enabled and not (
+            owner or PrincipalService.scope_for(ctx, Perm.ARTIFACTS_EDIT) is Scope.ALL
+        ):
             raise AuthorizationError(
                 message="Only the page's owner or an admin can turn this off.",
                 details={"artifact_id": artifact.id},
@@ -3677,8 +4112,8 @@ class ArtifactService:
             live
             and data
             and ctx.user_id is not None
-            and await member_context(
-                self.db, organization_id=artifact.organization_id, user_id=ctx.user_id
+            and await PrincipalService(self.db).for_member(
+                organization_id=artifact.organization_id, user_id=ctx.user_id
             )
             is not None
         )
@@ -3690,8 +4125,8 @@ class ArtifactService:
             if data
             and ctx.user_id is not None
             and as_themselves(ctx)
-            and await member_context(
-                self.db, organization_id=artifact.organization_id, user_id=ctx.user_id
+            and await PrincipalService(self.db).for_member(
+                organization_id=artifact.organization_id, user_id=ctx.user_id
             )
             is not None
             else []
@@ -3706,6 +4141,18 @@ class ArtifactService:
             actions=bool(offered),
             awaiting_consent=live and not view.data,
         )
+        for action in offered:
+            configured = (artifact.task_destinations or {}).get(str(action.workflow_id))
+            if configured:
+                destination = ProjectFiling.model_validate(configured)
+                try:
+                    project = await ProjectService(self.db).get(
+                        ctx, destination.project_id, perm=Perm.PROJECTS_USE
+                    )
+                except AuthorizationError, NotFoundError:
+                    continue
+                action.destination = destination
+                action.project_name = project.name
         shown.actions = offered
         return shown
 
@@ -3948,8 +4395,8 @@ class ArtifactService:
         )
         bindings = sorted(_bindings_of(version), key=lambda item: item.name)
         owner = (
-            await member_context(
-                self.db, organization_id=artifact.organization_id, user_id=artifact.owner_user_id
+            await PrincipalService(self.db).for_member(
+                organization_id=artifact.organization_id, user_id=artifact.owner_user_id
             )
             if bindings and artifact.owner_user_id is not None
             else None
@@ -4241,8 +4688,12 @@ class ArtifactService:
         org = await organization_repo.get_by_id(self.db, artifact.organization_id)
         if org is None:
             raise NotFoundError(message="App not found")
-        await artifact_repo.count_public_view(self.db, artifact.id, at=datetime.now(UTC))
+        interactive = await public_app.resolve(self.db, artifact, version)
+        # An interactive page loads the embed next, which records its own view.
+        if interactive is None:
+            await artifact_repo.count_public_view(self.db, artifact.id, at=datetime.now(UTC))
         return PublicArtifactRead(
+            interactive_url=embed_url_for(artifact) if interactive else None,
             show_agenticos_attribution=org.public_agenticos_attribution,
             title=artifact.title,
             published_at=artifact.published_at,
@@ -4254,7 +4705,49 @@ class ArtifactService:
                 public_key=public_key,
                 inject=await self._public_data_owner(artifact, version) is not None,
                 password_hash=artifact.public_password_hash,
+                form=artifact_actions.form_of(version.actions) is not None,
             ),
+        )
+
+    async def submit_public_form(
+        self, public_key: str, submission: PublicFormSubmission
+    ) -> WorkflowFormSubmitted:
+        """Send a stranger's values from a public page to the form its version declares.
+
+        The public page or the embed document posts them for the page in its frame,
+        which cannot reach the network itself. The link must open the page now, behind
+        its password if it has one, and still serve the version the visitor was shown;
+        the form then decides as its own page would
+        (:func:`~app.services.artifact_actions.submit_form`). Nothing of the form - its
+        address, its title, its publisher - is told to the page or the visitor beyond
+        its thanks.
+
+        Raises:
+            NotFoundError: The link opens nothing, serves another version now, or its
+                version declares no open form; told alike.
+            AuthorizationError: The link has a password and this is not it.
+            RateLimitError: The form has taken its allowance for this minute.
+            WorkflowRunInputInvalidError: The values do not fit the form's fields.
+        """
+        artifact, version = await self._public(public_key)
+        if artifact.public_password_hash is not None and (
+            submission.password is None
+            or not await asyncio.to_thread(
+                verify_password, submission.password, artifact.public_password_hash
+            )
+        ):
+            raise AuthorizationError(
+                message="That password is not right.", details={"password_required": True}
+            )
+        if version.number != submission.version:
+            raise NotFoundError(
+                message=artifact_actions.NO_FORM, details={"artifact_id": str(artifact.id)}
+            )
+        return await artifact_actions.submit_form(
+            self.db,
+            artifact,
+            version,
+            WorkflowFormSubmission(values=submission.values, website=submission.website),
         )
 
     async def embed(self, public_key: str) -> EmbedDocument:
@@ -4281,22 +4774,57 @@ class ArtifactService:
         protected = artifact.public_password_hash is not None
         if not protected:
             await artifact_repo.count_public_view(self.db, artifact.id, at=datetime.now(UTC))
-        document = _embed_document(
-            nonce=nonce,
-            title=artifact.title,
-            frame_url=None
+        form = not protected and artifact_actions.form_of(version.actions) is not None
+        active = await public_app.resolve(self.db, artifact, version)
+        frame = (
+            None
             if protected
             else _view(
                 version,
                 live=False,
                 public_key=public_key,
                 inject=await self._public_data_owner(artifact, version) is not None,
-            ).url,
-            public_url=public_url_for(artifact) or "",
+                actions=active is not None,
+                form=form,
+            )
         )
+        document = _embed_document(
+            nonce=nonce,
+            title=artifact.title,
+            frame_url=frame.url if frame else None,
+            public_url=public_url_for(artifact) or "",
+            form=(
+                EmbedForm(
+                    page_nonce=frame.nonce,
+                    version=version.number,
+                    url=f"{settings.API_V1_STR}/public/apps/{public_key}/form",
+                )
+                if form and frame is not None
+                else None
+            ),
+        )
+        if frame and active:
+            cfg = _script_json(
+                {
+                    "n": frame.nonce,
+                    "generation": str(active.grant.generation),
+                    "label": active.action.choice.label,
+                    "name": active.action.choice.name,
+                    "workflow": str(active.grant.workflow_id),
+                    "fields": active.action.fields,
+                    "suffixes": active.grant.suffixes,
+                    "maxFiles": active.grant.max_files,
+                    "maxMB": active.grant.max_mb,
+                    "hours": active.grant.retention_hours,
+                }
+            )
+            script = f'<script nonce="{nonce}">({_VISITOR_BRIDGE})({cfg})</script>'
+            document = document.replace(b"</body>", script.encode() + b"</body>")
         return EmbedDocument(
             document=document,
-            policy=embed_security_policy(nonce=nonce, embed_origins=origins),
+            policy=embed_security_policy(
+                nonce=nonce, embed_origins=origins, interactive=active is not None, form=form
+            ),
             available=True,
         )
 
@@ -4348,6 +4876,8 @@ class ArtifactService:
         else:
             live = payload.get("live") is True
         actions = member and nonce != "" and payload.get("acts") is True
+        # Only a stranger's page sends to a form: a member's runs are actions, confirmed.
+        form = not member and nonce != "" and artifact_actions.form_of(version.actions) is not None
         if member:
             initial = (
                 await self._injection(payload, artifact, version)
@@ -4356,6 +4886,13 @@ class ArtifactService:
             )
         else:
             initial = await self._public_injection(payload, artifact, version)
+            if (
+                payload.get("visitor") is True
+                and nonce
+                and await public_app.resolve(self.db, artifact, version)
+            ):
+                actions = True
+                embeddable = True
         return ServedArtifact(
             document=render(
                 version,
@@ -4365,8 +4902,10 @@ class ArtifactService:
                 live=live,
                 initial=initial,
                 actions=actions,
+                form=form,
             ),
-            embed_origins=list(artifact.embed_origins or []) if embeddable else [],
+            embed_origins=([_content_origin()] if actions and not member else [])
+            + (list(artifact.embed_origins or []) if embeddable else []),
         )
 
     @staticmethod
@@ -4459,7 +4998,9 @@ class ArtifactService:
         user_id = read_uuid_claim(claims, "uid")
         organization_id = read_uuid_claim(claims, "org")
         reader = (
-            await member_context(self.db, organization_id=artifact.organization_id, user_id=user_id)
+            await PrincipalService(self.db).for_member(
+                organization_id=artifact.organization_id, user_id=user_id
+            )
             if user_id is not None and organization_id == artifact.organization_id
             else None
         )

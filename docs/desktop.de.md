@@ -1,5 +1,5 @@
 ---
-source_sha: "858eb18f25bc"
+source_sha: "2c72e247f6e2"
 ---
 
 # Die Desktop-App { #the-desktop-app }
@@ -87,7 +87,7 @@ sie sind keine Voraussetzung für die Wahl einer Verbindung.
 
 Beim Verbinden der Desktop-App können Sie statt der Serveradresse den ursprünglichen Einladungslink einfügen. Die App verbindet sich mit dessen Server und öffnet die Einladung; das Ziel bleibt beim Anmelden erhalten. Die Einladung wird nicht automatisch angenommen und ihr Token nicht in den nativen Einstellungen gespeichert. Die optionale Verbindungsprüfung wartet, bis die Einladung abgeschlossen ist.
 
-Der native Start unterstützt Englisch, Polnisch, Deutsch, Türkisch, Niederländisch, brasilianisches Portugiesisch Ukrainisch und Vietnamesisch. Die Konsole unterstützt
+Der native Start unterstützt Englisch, Polnisch, Deutsch, Türkisch, Niederländisch, brasilianisches Portugiesisch Ukrainisch, Vietnamesisch, vereinfachtes Chinesisch und traditionelles Chinesisch. Die Konsole unterstützt
 zusätzlich Französisch.
 Die Auswahl wird an die Konsole übergeben; die gespeicherte Kontosprache hat
 weiterhin Vorrang. Lokal wird ein Arbeitsbereichsname abgefragt; ein separater
@@ -550,7 +550,9 @@ Was passiert, der Reihe nach:
    das httpOnly-Cookie mit einer vorgemerkten Einladung lesen und anhängen kann.
 2. Das Fenster sieht dann eine Navigation zu `/api/v1/oauth/<provider>/login` des
    _Deployments_, übergibt sie mit angehängtem `client=desktop` und frisch
-   erzeugtem `desktop_nonce` an den System-Browser und folgt ihr nicht.
+   erzeugtem `desktop_nonce` an den System-Browser und folgt ihr nicht. Wenn API und
+   Konsole unterschiedliche Adressen verwenden, fragt die Desktop-App die Adresse
+   der öffentlichen API des Deployments bei der Konsole ab.
 3. Sie melden sich dort an, in einem echten Browser mit Ihren eigenen Passwörtern,
    Erweiterungen und welchem zweiten Faktor auch immer.
 4. Der Callback des Deployments erkennt, dass dieser Versuch ein Desktop-Versuch

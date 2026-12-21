@@ -8,16 +8,19 @@ See `app.workflows.nodes._teams`.
 
 from uuid import UUID
 
+import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.services.channels.base import OutgoingMessage
 from app.services.channels.teams import TeamsAdapter
+from app.services.channels.teams_card import TeamsCardFields
+from app.services.workflow_execution import channel_buttons, context
 from app.workflows.contracts.results import Completed, NodeResult
 from app.workflows.nodes._channels import ChannelBotConfig, failed
 from app.workflows.nodes._teams import TEXT_MAX_CHARS, bad_message_id, in_channel
 
 
-class TeamsMessageSendInput(BaseModel):
+class TeamsMessageSendInput(channel_buttons.ButtonInput, TeamsCardFields):
     """Which channel, what it says, and the thread to answer in if any."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -34,6 +37,9 @@ class TeamsMessageSendInput(BaseModel):
         description="A thread's first message id, to answer in its thread; empty posts a new one",
     )
 
+    def action_labels(self) -> list[str]:
+        return super().action_labels() + [button.label for button in self.buttons]
+
 
 class TeamsMessageOutput(BaseModel):
     """The message, as `teams.message.update` takes it."""
@@ -43,6 +49,10 @@ class TeamsMessageOutput(BaseModel):
     conversation_id: UUID
     message_id: str
     thread_id: str | None = None
+
+
+class TeamsSendOutput(TeamsMessageOutput):
+    choice: str | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 async def handle(config: BaseModel | None, node_input: BaseModel | None) -> NodeResult:
@@ -56,19 +66,48 @@ async def handle(config: BaseModel | None, node_input: BaseModel | None) -> Node
         return refused
 
     async def send(adapter: TeamsAdapter, token: str, chat_id: str) -> NodeResult:
-        message_id = await adapter.begin_reply(
-            token, OutgoingMessage(platform_chat_id=chat_id, text=node_input.text)
-        )
-        if message_id is None:
+        # A send is not safe to repeat, so a failure after the message may have been
+        # posted says so rather than read as one to retry (#3959 review).
+        choice = None
+        try:
+            if wake := context.current().button_wake:
+                if wake.choice is None:
+                    return failed("CHANNEL_CHOICE_TIMEOUT", "No reply arrived within 24 hours")
+                choice, message_id = wake.choice, wake.message_id
+            elif node_input.buttons or node_input.card_title:
+                prompt = channel_buttons.prompt_for(
+                    config.bot_id, "teams", chat_id, node_input.text, node_input.buttons
+                )
+                message_id = await adapter.post_card(
+                    token, prompt, layout=node_input if node_input.card_title else None
+                )
+                if message_id and (
+                    wait := channel_buttons.wait_for_choice(node_input.buttons, message_id)
+                ):
+                    return wait
+            else:
+                message_id = await adapter.begin_reply(
+                    token, OutgoingMessage(platform_chat_id=chat_id, text=node_input.text)
+                )
+        except httpx.ReadTimeout, httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError:
             return failed(
-                "CHANNEL_CALL_FAILED",
-                "Teams accepted the message but returned no id for it",
+                "CHANNEL_SEND_UNCERTAIN",
+                "Teams did not answer after the message was sent, so it may have been "
+                "posted. Check the channel before running this step again",
                 platform="teams",
             )
-        return Completed[TeamsMessageOutput](
-            output=TeamsMessageOutput(
+        if message_id is None:
+            return failed(
+                "CHANNEL_SENT_WITHOUT_ID",
+                "Teams posted the message but returned no id for it, so later steps "
+                "cannot address it. Running this step again posts it twice",
+                platform="teams",
+            )
+        return Completed[TeamsSendOutput](
+            output=TeamsSendOutput(
                 conversation_id=node_input.conversation_id,
                 message_id=message_id,
+                choice=choice,
                 thread_id=reply_to,
             )
         )

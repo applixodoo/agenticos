@@ -1,5 +1,5 @@
 ---
-source_sha: "ade94bee1a2e"
+source_sha: "64c8c88cc936"
 ---
 
 # Aplicaciones { #artifacts }
@@ -330,6 +330,10 @@ propietario al que se elimina y se vuelve a invitar empieza de cero. Un propieta
 desactiva y se reactiva recupera sus consentimientos: reactivar es un acto de toda la cuenta,
 en cada organización a la que pertenece.
 
+Ser propietario de una página no otorga nada una vez que termina la membresía. Un run
+que actúa por un propietario que se ha ido o ha sido desactivado ya no lista, abre ni cambia sus
+páginas, y deja de recibir las notificaciones de la página.
+
 #### Volver a publicar { #republishing }
 
 Cuando un editor que no es el propietario publica una versión que lee datos distintos, la
@@ -593,6 +597,32 @@ una página alojada, un remitente de canal no vinculado y la entrega de un trigg
 eventos de un agent (GitHub, correo, relé de webhooks) no cuentan, ni tampoco un run
 de workflow admitido por una puerta pública ni nada en la cadena de ese run.
 
+## Copiar una aplicación { #copy-an-app }
+
+Selecciona la aplicación al exportar el proyecto y revisa sus dependencias. La copia
+incluye el código HTML o Markdown actual con los recursos incrustados. El ZIP guarda
+el código en un archivo aparte. Comprueba si contiene datos privados antes de compartir
+el archivo. Necesitas permiso para editar la aplicación de origen y el agente que
+publica en el destino.
+
+La nueva aplicación es privada. Los enlaces públicos, los permisos, los registros y
+los consentimientos se quedan en el origen. Si hay acciones, consultas o un formulario,
+la copia se abre como página estática. Asigna el formulario a un workflow con el mismo
+ID de paso del disparador Form. Si omites ese workflow, la copia pierde el vínculo
+del formulario. Para usar los vínculos, publica el agente y los workflows asignados,
+revisa los vínculos en el **Historial** y restaura la versión 1. La restauración vuelve
+a comprobar el acceso. Las consultas pueden requerir otro consentimiento.
+
+Las consultas necesitan columnas con el mismo nombre y tipo. Si cambias de tabla,
+revisa también los nombres de las opciones. Una aplicación sin agente de publicación o
+con una consulta sobre una ejecución anterior concreta solo se puede vincular a otra
+existente. Las consultas que requieren otra tabla vinculada se configuran a mano.
+Los identificadores escritos en el código se conservan.
+
+Si omites una dependencia, se omiten las acciones y consultas que la utilizan.
+Si una consulta usa una columna u opción archivada, solo puedes vincular la aplicación.
+El filtro de un paso del flujo conserva el identificador de ese paso.
+
 ## Acciones { #actions }
 
 Una página puede iniciar un [workflow](workflows.md), o pedir algo a un agent existente
@@ -635,6 +665,31 @@ anterior conserva la suya. Desvincular después un workflow del agent no edita u
 publicada; el estado propio del workflow y el acceso de cada lector se comprueban cada vez que se
 abre la página y de nuevo cuando se inicia un run.
 
+### Acceso de visitantes { #visitor-access }
+
+Los enlaces públicos y las páginas insertadas se abren inicialmente en modo de lectura.
+En un enlace sin contraseña, el propietario de la App puede elegir en **Acceso de visitantes**
+un workflow declarado que pueda editar y ejecutar. Revisa las conexiones, los costes y
+la respuesta final antes de activarlo. Cualquiera que tenga el enlace puede ejecutar
+ese workflow con los permisos del propietario y ver el texto y los datos estructurados
+de la respuesta. El visitante no recibe una cuenta ni acceso a los registros de ejecución.
+
+Limita los inicios a 1–30 por minuto para la App y la conservación a 1–168 horas desde
+el fin de la ejecución. La carga de archivos y la descarga de resultados están
+desactivadas inicialmente. Indica las extensiones y los límites por ejecución (hasta
+10 archivos y 25 MB en total).
+
+Usa `agenticos.chooseFiles`, `run`, `onRun` y `openFile`
+como en la App de un miembro. La vista previa muestra texto e imágenes de mapa de bits
+habituales. El HTML se muestra como código fuente. Solo están disponibles los archivos
+devueltos por esa ejecución. Descárgalos antes de cerrar o recargar la pestaña, ya que
+se pierde la clave privada de acceso. La siguiente limpieza elimina los archivos y las
+ejecuciones caducadas.
+
+Cambiar los ajustes del enlace, sustituirlo o desactivar la ejecución invalida las claves.
+Una versión distinta de la App o del workflow requiere revisión. Revocar el acceso
+no cancela el trabajo en curso.
+
 ### Quién ve qué acciones { #who-sees-which-actions }
 
 Cuando la consola abre una página, lista las acciones que declara la **versión servida** y que
@@ -645,13 +700,14 @@ página que también ejecuta agents lo llama **Run** y enlaza la página de cada
 
 Una página no recibe acciones, y su llamada `run` se rechaza de inmediato, cuando se muestra:
 
-- en un enlace público, en un embed, en una vista previa o en la miniatura de una tarjeta;
+- en un enlace público o un embed sin [acceso de visitantes](#visitor-access), en una vista previa o una miniatura;
 - como una versión anterior del historial, o una que no es la versión que se sirve a este lector
   (una audiencia aún espera el consentimiento para la más nueva);
 - a un miembro que no puede ejecutar ninguno de sus workflows, o a una sesión suplantada.
 
 La ruta de inicio rechaza todo lo mismo, así que una página que se saltara la consola no
-ganaría nada.
+ganaría nada. Una página en un enlace público o en un embed aún puede enviar valores al
+único [formulario](#public-form) que declara.
 
 ### Ejecutar una desde la página { #running-one-from-the-page }
 
@@ -700,7 +756,7 @@ redacte su propio texto:
 | `unknown_action` | Ninguna acción declarada que el lector pueda ejecutar encaja |
 | `invalid_input` | Falta un valor, es desconocido o de tipo erróneo; `error.problems` lista `{field, kind}` solo cuando el problema lo encontró la consola, y no está si respondió el servidor con 422 |
 | `rate_limited` | Demasiados runs de esta persona, o la cuota de admisión del llamante o de la organización |
-| `not_found`, `unavailable` | La acción ya no existe, ya no se puede iniciar a mano o está archivada, o la página no puede ejecutar acciones aquí en absoluto (un enlace público, un embed, una vista previa, el historial, un lector sin ninguna acción ejecutable) |
+| `not_found`, `unavailable` | La acción ya no existe, ya no se puede iniciar a mano o está archivada, o la página no puede ejecutar acciones aquí en absoluto (un enlace o embed de solo lectura, una vista previa, el historial, un lector sin ninguna acción ejecutable) |
 | `failed` | No se pudo iniciar o seguir el run |
 | `page_changed` | La página se reemplazó mientras la pregunta estaba abierta |
 | `no_task` | La entrada nombra un archivo, y no hay abierta ninguna [tarea](#app-tasks) que la persona pueda continuar |
@@ -767,6 +823,10 @@ el encabezado y las opciones de cada pregunta, y si se pueden elegir varias) y `
 guarda un archivo.
 
 ### Trabajar en una tarea { #app-tasks }
+
+Quien edita una aplicación interna puede elegir **Proyecto de destino** en la barra superior. Seleccione un flujo con entrada de archivo, el proyecto, la carpeta raíz y la organización de archivos. Si lo desea, indique un campo de texto del primer nivel de la salida. La consola usa su valor como nombre de una sola carpeta. Cuando la carpeta existe, elija entre detener la entrega y crear una subcarpeta con la fecha y hora UTC. Los envíos simultáneos reciben nombres distintos.
+
+Sin una tarea abierta, elija un archivo en el formulario y compruebe el destino. Añadir el archivo inicia una tarea si el campo identifica un único flujo configurado. Se mantiene la confirmación habitual. Abra **Resultados** para comprobar la entrega por separado del procesamiento. Si el nombre falta o no es válido, corríjalo y reintente la entrega mientras se conserven los archivos. Los archivos proceden de la misma ejecución. Las tareas manuales, los enlaces públicos y las vistas integradas siguen funcionando igual.
 
 Un run iniciado desde una página termina, y el siguiente no recuerda nada. Cuando el
 trabajo necesita archivos o más de una sesión - un contrato que revisar, un lote de
@@ -861,6 +921,67 @@ Pasado un límite, la persona ve un mensaje y la página recibe `rate_limited`. 
 audita como `artifact.action_started` con la página, la versión, el workflow o el agent y el run - nunca la
 entrada, que es de la persona y está en el propio run. Consulta [gobernanza](governance.md#audit) y
 [la página de seguridad](security.md#a-page-that-starts-workflows).
+
+### Un formulario en el enlace público { #public-form }
+
+Un enlace público y un embed no ejecutan acciones: allí nadie es un miembro que pueda
+confirmar un run. Aun así, una página así puede enviar lo que un visitante escribió, a
+través del [trigger **Form**](workflows.md#from-a-form) de un workflow. El agent declara
+un formulario al publicar, con el argumento `form` de `publish_artifact`: el id o el nombre
+exacto de un workflow.
+
+```json
+{"form": "Contact request"}
+```
+
+El workflow debe estar vinculado en la capability Workflows del agent y la persona detrás
+del run que publica debe poder ejecutarlo, y debe empezar con exactamente un trigger **Form**
+cuya página esté publicada y no en pausa. Omitir `form` conserva el formulario
+de la versión actual, y `""` lo elimina. Como las acciones, el formulario se guarda con la
+versión, solo un run que actúa por un miembro lo declara, lo cambia o lo elimina, y una
+restauración lo vuelve a comprobar.
+
+En el enlace público y en sus embeds, y en ningún otro sitio, la página llama a
+`agenticos.submit(values)` - `AO.submit` en el kit de página - con exactamente los campos
+del formulario:
+
+```js
+AO.submit({ name: "Ada", email: "ada@example.com" }).then(
+  () => show("Thank you"),
+  (error) => show("not sent", error.message, error.problems),
+);
+```
+
+La página sigue sin poder llegar a la red. Publica los valores a la página que rodea su
+frame, la página pública o el documento del embed, que los envía a la ruta de formulario
+del enlace, `POST /api/v1/public/apps/<key>/form`, con la versión que se mostró al
+visitante y, para un enlace con contraseña, la contraseña.
+
+El servidor comprueba que el enlace abre la página y sigue sirviendo esa versión, encuentra
+el formulario que declara esa versión y le entrega los valores como lo haría la propia
+página del formulario: los mismos campos, el mismo campo trampa oculto y el mismo
+`RATE_LIMIT_FORM_SUBMISSIONS_PER_MINUTE`. El run empieza como el miembro que publicó el
+formulario, con el trigger **Form** (`form`), y registra la página y su versión, que
+los pasos leen como [`source`](workflows.md#from-an-app).
+
+No se pregunta a nadie antes, porque el formulario es tan público como su propio enlace. El
+visitante ve cada valor que envió la página, como texto, en una barra bajo la página, y si
+llegó. La página recibe un código, nunca la dirección del formulario, su título ni su
+respuesta:
+
+| Código | Cuándo |
+|---|---|
+| `sent` | El formulario aceptó los valores; la promesa se resuelve con `{status: "sent"}` |
+| `invalid_input` | Falta un valor, es desconocido o tiene un tipo incorrecto; `error.problems` lista `{field, kind}` cuando el formulario los nombró |
+| `rate_limited` | El formulario o el enlace aceptó demasiadas peticiones este minuto, o hay demasiado trabajo de la organización en curso |
+| `unavailable` | La versión no declara ningún formulario; el formulario está en pausa o quien lo publicó ya no puede ejecutarlo; el enlace está desactivado, caducado o ahora sirve otra versión; o la página está abierta en la consola, donde ejecuta acciones en su lugar |
+| `busy` | El envío anterior de la página aún no tiene respuesta |
+| `not_ready` | La página preguntó antes de que su frame terminara de cargar |
+| `failed` | La petición no llegó al servidor, o el servidor falló |
+
+Pausar el formulario, desactivar el enlace de la página o publicar una versión sin
+formulario lo detiene al instante. Sustituir el enlace propio del formulario no cambia nada
+aquí: la página nunca lo conoció.
 
 ## Un nombre, un enlace { #one-name-one-link }
 
@@ -1087,27 +1208,31 @@ que sus scripts se ejecuten, exactamente como en la página guardada. El marco i
 su tamaño, sus errores y un latido; un dibujo que deja de latir se cierra en lugar de
 bloquear la pestaña.
 
-**En el chat.** Un dibujo está en la propia conversación, sin tarjeta alrededor,
-desde el borde izquierdo del texto del mensaje: un SVG se ajusta por su `viewBox` y
-se reduce por encima de 560 píxeles, una página se compone al ancho de la columna y
-se reduce por encima de 900. Una línea discreta debajo lo nombra y dice si todavía
-se está dibujando; *Mostrar código*, *Descargar* (`.svg`, `.html` o la fuente
-Mermaid), *Copiar como imagen* para un SVG, *Guardar en Apps* y *Abrir panel
-lateral* aparecen en esa línea cuando el puntero está sobre el dibujo, y siempre
-en una pantalla táctil. Mientras se transmite, el dibujo conserva la altura que
-declaró su llamada, sobre un tono suave, para que la conversación no se mueva bajo
-el lector. En un teléfono, un toque en la vista previa la abre sobre la
-conversación. El zoom está en la esquina
-inferior derecha del dibujo mientras el puntero está encima: un SVG se dibuja más
-grande, una página se escala, y el marco se desplaza cuando el dibujo lo supera.
-Un error que el dibujo informa llega con *Arreglarlo*, que se lo pide al agent.
+**En el chat.** Un dibujo está en la propia conversación, sin tarjeta alrededor ni
+línea de texto debajo, desde el borde izquierdo del texto del mensaje y con 672
+píxeles de ancho como máximo: un SVG se ajusta por su `viewBox` y se reduce por
+encima de 480 píxeles, una página se compone a ese ancho y se reduce por encima de
+640. *Mostrar código*, *Descargar* (`.svg`, `.html` o la fuente Mermaid), *Copiar
+como imagen* para un SVG, *Guardar en Apps*, *Abrir panel lateral* y el zoom están
+en una fila debajo, visible mientras el puntero está sobre el dibujo o un botón de
+la fila tiene el foco del teclado - nunca sobre el dibujo, donde taparían sus
+propios botones. Antes de que llegue nada, el marco está a su altura inicial con una
+luz que pasa por encima; sigue cubierto hasta que algo se ve en la página, entonces
+el dibujo aparece y lo que llega después entra suavemente en su sitio. Mientras se
+transmite, una línea debajo dice que se está dibujando, y el dibujo conserva la
+altura que declaró su llamada, para que la conversación no se mueva bajo el lector. Cuando el agent revisa un dibujo en la misma respuesta - casi siempre
+para arreglar lo que el dibujo informó -, solo se muestra la revisión. En un
+teléfono, un toque en la vista previa lo abre sobre la conversación, con los mismos
+botones en su cabecera. El zoom dibuja un SVG más grande y escala una página, y el
+marco se desplaza cuando el dibujo lo supera. Un error que el dibujo informa llega
+al agent mientras corre el turno; *Arreglarlo* en la fila se lo vuelve a pedir.
 
 Para un SVG terminado, **Descargar** ofrece el archivo vectorial o un PNG de
 2000 píxeles de ancho con las mismas proporciones. El PNG se prepara en el navegador
 y también se puede descargar desde el panel lateral. Durante la preparación,
 la descarga queda desactivada. Si la exportación falla, un mensaje indica que puedes intentarlo de nuevo.
 
-**Abrir panel lateral** muestra la visualización junto a la conversación y el cuadro de mensaje en pantallas anchas. Arrastra el borde o ajusta el ancho con las flechas y cambia entre **Vista previa** y **Código**. Los chats estrechos usan toda la ventana. La misma página permanece montada al cambiar de vista y cerrar el panel; se conservan los formularios, controles deslizantes y posiciones de cámara 3D. Abrir otra visualización no reinicia la anterior. Cambiar de conversación termina ese workspace.
+**Abrir panel lateral** muestra la visualización junto a la conversación y el cuadro de mensaje en pantallas anchas. En la respuesta queda una línea en su lugar con su nombre y **Mostrar aquí**, que la devuelve. Arrastra el borde o ajusta el ancho con las flechas y cambia entre **Vista previa** y **Código**. Los chats estrechos usan toda la ventana. La misma página permanece montada al cambiar de vista y cerrar el panel; se conservan los formularios, controles deslizantes y posiciones de cámara 3D. Abrir otra visualización no reinicia la anterior. Cambiar de conversación termina ese workspace.
 
 Las pestañas **Visualizaciones**, **Navegador** y **Archivos** comparten este espacio de trabajo. Al cambiar de pestaña, la visualización y el archivo seleccionados siguen montados, incluidos sus controles y posición de desplazamiento. La sesión del navegador sigue seleccionada; su vista en directo se pausa mientras su pestaña está oculta. La navegación automática no reemplaza una pestaña que hayas elegido. Abrir un adjunto selecciona Archivos; **Volver a todos los archivos** muestra la lista. Cerrar el espacio conserva la selección hasta cambiar de conversación.
 
@@ -1144,7 +1269,11 @@ para valores exactos, `create_chart` para cifras que ver - así «ahora en gráf
 convierte una tabla en un gráfico nativo - y un dibujo para explicar cómo se mueve
 algo, hacer una herramienta para el momento o seguir lugares en un mapa. Sus
 plantillas son un diagrama, una explicación con controles deslizantes, un avión 3D
-con cabeceo, alabeo y guiñada, una calculadora y un itinerario. Un chat vacío con
+con cabeceo, alabeo y guiñada, una calculadora y un itinerario; muestran un mecanismo que funciona, no un aspecto
+que repetir. El skill hace que el agent elija una dirección para cada dibujo -
+tranquila y exacta para un diagrama o una herramienta, editorial para una
+explicación, un mundo propio e iluminado para una escena o un juego, color y
+tipografía para un cartel - en lugar de un único estilo para todos. Un chat vacío con
 un agent que dibuja se abre con un iniciador para cada uno. Activar Visuals en el
 Builder vincula también Charts.
 
@@ -1155,14 +1284,17 @@ cualquier referencia fuera del archivo. Una página se abre con la política del
 por delante de todo lo que escribió, y carga sus bibliotecas desde el origen de
 artefactos de este despliegue.
 
-**Guardarlo como aplicación.** *Guardar en Aplicaciones* toma un título y un nombre,
-ambos rellenados, y publica el visual como versión de una aplicación bajo el agente
+**Guardarlo como aplicación.** *Guardar en Aplicaciones* solo pide un título, ya
+rellenado, y publica el visual como versión de una aplicación bajo el agente
 cuyo turno lo dibujó, en el entorno en el que corrió ese turno, propiedad de quien lo guarda y privada hasta que la comparta. El
 servidor reconstruye el visual a partir de la transcripción - con las revisiones
 aplicadas - en lugar de tomar bytes del navegador, así que la aplicación es exactamente
-lo que dibujó el agente. Guardarlo con un nombre que la persona ya tiene añade una
-versión a esa aplicación - así una revisión de un dibujo guardado actualiza la página con
-la que se compartió. Guardar requiere `artifacts:edit`.
+lo que dibujó el agente. El nombre de una aplicación nueva se forma a partir del
+título y nunca es uno bajo el que el agente ya tenga una aplicación (se añade `-2`,
+`-3`), así que dos dibujos con el mismo título dan dos aplicaciones. Un dibujo ya
+guardado - o su revisión - actualiza esa aplicación con una versión nueva; así una
+revisión actualiza la página con la que se compartió. Por la API, `name` en
+`POST .../visuals/{id}/publish` sigue eligiendo la aplicación. Guardar requiere `artifacts:edit`.
 
 **Desde un delegado.** Un dibujo se queda en el run que lo hizo, así que un agente
 que trabaja como delegado de otro agente no dibuja: `draw` se lo dice, y describe la
@@ -1417,13 +1549,18 @@ consola ni a la persona que la mira:
   [datos en vivo en un enlace público](#live-data-on-a-public-link) y
   [la página de seguridad](security.md#a-pages-data-and-its-address).
 - Una página puede pedir que se inicie un [workflow](#actions) a través del mismo puente, con
-  `agenticos.run`, y solo lo ofrece el visor de página de la consola: la dirección lleva el
-  derecho a pedir, y un enlace público, un embed, una vista previa y una miniatura rechazan la
-  llamada de inmediato. La petición vuelve a ser **solo una petición**. La consola la acepta de su
+  `agenticos.run`. Los enlaces públicos y los embeds requieren [acceso de visitantes](#visitor-access).
+  En la consola la petición es **solo una petición**. La consola la acepta de su
   propio frame bajo el nonce de esa carga, la empareja con una acción que el servidor listó para
   este lector y la versión servida, y le pregunta a la persona en un diálogo antes de que empiece
   nada. El run es entonces suyo, así que una página manipulada por prompt injection puede hacer que
   la persona lea una pregunta, nunca responderla por ella.
+- En un enlace público y en un embed, una página que declara un
+  [formulario](#public-form) puede pedir a la página que rodea su frame que envíe valores
+  a ese formulario, de nuevo con `postMessage` y bajo el nonce de su carga. La política de
+  la propia página no cambia. La página pública envía solo a la ruta de formulario del
+  enlace, y lo mismo el documento del embed, cuya política permite entonces
+  `connect-src 'self'` y nada más. La dirección del formulario nunca llega a la página.
 - Una dirección firmada carga su página unas pocas veces por minuto como mucho,
   contadas por dirección antes de leer nada. La consola y la página pública
   emiten una dirección nueva cada vez que dibujan el frame, y emitirla a través
@@ -1605,7 +1742,9 @@ del despliegue, bajo `artifacts/<organization>/<artifact>/`.
 
 ## Carga de vistas previas y uso compartido { #preview-loading-and-sharing }
 
-Las vistas previas del chat reservan espacio mientras carga el renderizador visual o la miniatura de Apps. Aparecen gradualmente cuando termina el renderizado o la decodificación; la preferencia de movimiento reducido desactiva la animación. Las listas de Apps usan miniaturas estáticas en caché por versión, en lugar de ejecutar cada aplicación al volver a la lista.
+Una App que publicó una ejecución en el chat aparece bajo la respuesta como una vista previa de enlace: una imagen pequeña e inactiva de la versión que escribió esa ejecución, dibujada en el mismo marco aislado que el visor de Apps, junto a su título, su versión y **Abrir el app**, que la abre en una pestaña nueva. La imagen solo se carga cuando su tarjeta se acerca a la pantalla, así que una conversación larga no ejecuta todas las Apps que creó.
+
+Las vistas previas de visuales reservan espacio mientras carga el renderizador y aparecen gradualmente al terminar el renderizado; la preferencia de movimiento reducido desactiva la animación. Las listas de Apps usan miniaturas estáticas en caché por versión, en lugar de ejecutar cada aplicación al volver a la lista.
 
 Los fallos temporales del renderizador y los tiempos de espera agotados reciben como máximo dos reintentos automáticos con retrasos crecientes. No se reintenta si falta la configuración del renderizador o se deniega el acceso. Volver a una tarjeta o cambiar su visibilidad no reinicia el límite agotado. Las imágenes correctas permanecen en caché para su versión autorizada.
 

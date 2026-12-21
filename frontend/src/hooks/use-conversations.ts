@@ -581,9 +581,8 @@ export function useConversations(query: Partial<ConversationQuery> = {}, enabled
           apiClient.get<ConversationMessagesResponse>(transcriptPath(id)),
         );
       } catch {
-        // The turn is saved whatever this read did; the transcript keeps what it
-        // shows, and the next saved turn reads it again.
-        return;
+        // Keep the transcript. A manual check reports the failure and offers another try.
+        return false;
       }
       if (
         ticket !== rereadRef.current ||
@@ -609,6 +608,7 @@ export function useConversations(query: Partial<ConversationQuery> = {}, enabled
         response.cost,
         keepsEarlier ? previous.hasEarlierMessages : page.hasEarlier,
       );
+      return true;
     },
     [setCurrentMessages, conversationApi, tenant, stillSameTenant],
   );
@@ -918,7 +918,11 @@ export function useConversations(query: Partial<ConversationQuery> = {}, enabled
         }
         toast.success(t("conversationDeleted"));
       } catch (err) {
-        const message = getErrorMessage(err, tErrors, t("failedDeleteConversation"));
+        const fallback = t("failedDeleteConversation");
+        const message =
+          err instanceof ApiError && err.status === 404
+            ? fallback
+            : getErrorMessage(err, tErrors, fallback);
         setError(message);
         toast.error(message);
       }

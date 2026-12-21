@@ -369,6 +369,17 @@ def get_rating_service(db: DBSession) -> MessageRatingService:
 MessageRatingSvc = Annotated[MessageRatingService, Depends(get_rating_service)]
 
 
+from app.services.message_reaction import MessageReactionService
+
+
+def get_reaction_service(db: DBSession) -> MessageReactionService:
+    """Create MessageReactionService instance with database session."""
+    return MessageReactionService(db)
+
+
+MessageReactionSvc = Annotated[MessageReactionService, Depends(get_reaction_service)]
+
+
 def get_streaming_rating_service(db: StreamingDBSession) -> MessageRatingService:
     """The ratings service for the CSV export, and nothing else.
 
@@ -382,6 +393,26 @@ def get_streaming_rating_service(db: StreamingDBSession) -> MessageRatingService
 
 
 StreamingMessageRatingSvc = Annotated[MessageRatingService, Depends(get_streaming_rating_service)]
+
+
+from app.services.run_outcome import RunOutcomeService
+
+
+def get_run_outcome_service(db: DBSession) -> RunOutcomeService:
+    return RunOutcomeService(db)
+
+
+RunOutcomeSvc = Annotated[RunOutcomeService, Depends(get_run_outcome_service)]
+
+
+from app.services.memory.corrections import DraftCorrectionService
+
+
+def get_draft_correction_service(db: DBSession) -> DraftCorrectionService:
+    return DraftCorrectionService(db)
+
+
+DraftCorrectionSvc = Annotated[DraftCorrectionService, Depends(get_draft_correction_service)]
 from app.services.rag_document import RAGDocumentService
 from app.services.rag_sync import RAGSyncService
 from app.services.sync_source import SyncSourceService
@@ -435,6 +466,7 @@ FileUploadSvc = Annotated[FileUploadService, Depends(get_file_upload_service)]
 from app.repositories import member_repo
 from app.services.organization import OrganizationService
 from app.services.retention import RetentionService
+from app.services.custom_role import CustomRoleService
 from app.services.member import MemberService
 from app.services.invitation import InvitationService
 from app.services.invitation_staging import InvitationStagingService
@@ -460,6 +492,11 @@ def get_member_service(db: DBSession) -> MemberService:
     return MemberService(db)
 
 
+def get_custom_role_service(db: DBSession) -> CustomRoleService:
+    """Create CustomRoleService instance with database session."""
+    return CustomRoleService(db)
+
+
 def get_invitation_service(db: DBSession) -> InvitationService:
     """Create InvitationService instance with database session."""
     return InvitationService(db)
@@ -473,6 +510,7 @@ def get_invitation_staging_service(redis: Redis) -> InvitationStagingService:
 OrganizationSvc = Annotated[OrganizationService, Depends(get_organization_service)]
 RetentionSvc = Annotated[RetentionService, Depends(get_retention_service)]
 MemberSvc = Annotated[MemberService, Depends(get_member_service)]
+CustomRoleSvc = Annotated[CustomRoleService, Depends(get_custom_role_service)]
 InvitationSvc = Annotated[InvitationService, Depends(get_invitation_service)]
 InvitationStagingSvc = Annotated[InvitationStagingService, Depends(get_invitation_staging_service)]
 from app.services.group import GroupService
@@ -547,7 +585,7 @@ from app.core.exceptions import (
 )
 from app.services import rate_limit
 from app.api.embed_cors import allow_embed_origin
-from app.core.audit import set_api_key
+from app.core.audit import current_impersonator, set_api_key
 from app.core.security import encode_untrusted, verify_token, read_mcp_app_page_identity
 from app.db.models.user import User
 from app.api.public_api import ASSISTANT_SURFACES, is_assistant_route, is_public_route
@@ -869,11 +907,10 @@ async def require_recent_sign_in_unless_key(
 
 RecentSignIn = Depends(require_recent_sign_in)
 RecentSignInUnlessKey = Depends(require_recent_sign_in_unless_key)
-from app.db.models.organization import Organization, OrganizationMember, OrgRole
+from app.db.models.organization import Organization, OrganizationMember
 
 # Module-level alias so tests can patch via `app.api.deps._member_repo`.
-# RequireOrgRole methods reference this alias instead of importing the repo
-# inline; routes using member_repo continue to import via the canonical path.
+# Routes using member_repo continue to import via the canonical path.
 from app.repositories import member_repo as _member_repo
 
 
@@ -944,6 +981,22 @@ async def get_active_organization(
 
 
 ActiveOrg = Annotated[Organization, Depends(get_active_organization)]
+
+
+async def get_mcp_policy_org(
+    request: Request,
+    user: CurrentUser,
+    db: DBSession,
+    x_organization_id: UUID | None = Header(None),
+) -> UUID | None:
+    """Personal connections remain user-wide unless a deployment enforces workspace policies."""
+    if settings.MCP_SERVER_POLICY_FILE is None:
+        return None
+    org = await get_active_organization(request, user, db, x_organization_id)
+    return org.id
+
+
+McpPolicyOrg = Annotated[UUID | None, Depends(get_mcp_policy_org)]
 
 
 def get_org_channel_bot_service(db: DBSession, org: ActiveOrg) -> ChannelBotService:
@@ -1341,6 +1394,16 @@ def get_table_view_service(db: DBSession) -> TableViewService:
 
 TableViewSvc = Annotated[TableViewService, Depends(get_table_view_service)]
 
+from app.services.virtual_tables.templates import TableTemplateService
+
+
+def get_table_template_service(db: DBSession) -> TableTemplateService:
+    """Create TableTemplateService instance with database session."""
+    return TableTemplateService(db)
+
+
+TableTemplateSvc = Annotated[TableTemplateService, Depends(get_table_template_service)]
+
 from app.services.virtual_tables.triggers import TableTriggerService
 
 
@@ -1564,6 +1627,7 @@ WorkflowWebhookTestSvc = Annotated[
 ]
 
 from app.core.permissions import AuthContext, Perm
+from app.services.authz import Principal, PrincipalService
 from app.services.sharing import SharingService
 
 
@@ -1608,16 +1672,8 @@ async def get_auth_context(
     membership = _membership_read(request, org, user) or await _member_repo.get(
         db, organization_id=org.id, user_id=user.id
     )
-    if membership is None and not user.is_app_admin:
-        raise NotFoundError(
-            message="Organization not found or access denied",
-            details={"org_id": str(org.id)},
-        )
-    ctx = AuthContext(
-        user_id=user.id,
-        organization_id=org.id,
-        role=membership.role if membership else "",
-        is_app_admin=user.is_app_admin,
+    ctx = PrincipalService(db).from_request(
+        user=user, membership=membership, organization_id=org.id
     )
     return _attributed(request, user, ctx, "console")
 
@@ -1660,18 +1716,11 @@ async def get_path_org_context(
             )
         return _attributed(request, user, caller.context, caller.surface)
     membership = await _member_repo.get(db, organization_id=org_id, user_id=user.id)
-    if membership is None and not user.is_app_admin:
-        raise NotFoundError(
-            message="Organization not found or access denied", details={"org_id": org_id}
-        )
+    ctx = PrincipalService(db).from_request(
+        user=user, membership=membership, organization_id=org_id
+    )
     if hasattr(request.state, "mfa_verified"):
         await require_organization_session(db, org_id, verified=request.state.mfa_verified)
-    ctx = AuthContext(
-        user_id=user.id,
-        organization_id=org_id,
-        role=membership.role if membership else "",
-        is_app_admin=user.is_app_admin,
-    )
     return _attributed(request, user, ctx, "console")
 
 
@@ -1679,7 +1728,7 @@ PathOrgAuth = Annotated[AuthContext, Depends(get_path_org_context)]
 
 
 def _refuse_missing(ctx: AuthContext, perms: tuple[Perm, ...]) -> AuthContext:
-    missing = [perm.value for perm in perms if not ctx.has(perm)]
+    missing = [perm.value for perm in perms if not PrincipalService.holds(ctx, perm)]
     if missing:
         raise AuthorizationError(
             message="Insufficient permissions",
@@ -1727,7 +1776,7 @@ def require_any(*perms: Perm) -> Callable[..., Awaitable[AuthContext]]:
     """Admit a collection action shared by any listed resource creator."""
 
     async def dependency(ctx: Auth) -> AuthContext:
-        if not any(ctx.has(perm) for perm in perms):
+        if not any(PrincipalService.holds(ctx, perm) for perm in perms):
             raise AuthorizationError(
                 message="Insufficient permissions",
                 details={"required_any": [perm.value for perm in perms]},
@@ -1748,7 +1797,7 @@ def key_needs(perm: Perm) -> Callable[..., Awaitable[None]]:
     async def dependency(ctx: Auth) -> None:
         # Through the auth context, as every public route goes: it is the narrowed
         # one for a key, and `key_allows` is always true for a session.
-        if not ctx.key_allows(perm):
+        if not PrincipalService.key_allows(ctx, perm):
             raise AuthorizationError(
                 message=f"This API key was not issued for {perm.value}",
                 details={"permission": perm.value},
@@ -1770,7 +1819,7 @@ def personal_key_needs(perm: Perm) -> Callable[..., Awaitable[None]]:
 
     async def dependency(request: Request, _user: CurrentUser) -> None:
         caller = _key_caller(request)
-        if caller is not None and not caller.context.key_allows(perm):
+        if caller is not None and not PrincipalService.key_allows(caller.context, perm):
             raise AuthorizationError(
                 message=f"This API key was not issued for {perm.value}",
                 details={"permission": perm.value},
@@ -1897,6 +1946,36 @@ async def limit_table_write(ctx: Auth) -> None:
     _refuse_if_over(decision, "Too many table writes in the last minute. Wait and try again.")
 
 
+async def limit_record_comment(ctx: Auth) -> None:
+    """Refuse a member writing record comments faster than people do.
+
+    A comment names readers who are each notified, so the table write limit alone let
+    one script send thousands of notifications a minute. Counted beside that limit, with
+    the same per-process floor when the shared limiter cannot count.
+    """
+    decision = await rate_limit.consume_with_local_floor(
+        surface="record_comment",
+        caller=f"org:{ctx.organization_id}:user:{ctx.subject_id}",
+        limit=rate_limit.record_comment_limit(),
+    )
+    _refuse_if_over(decision, "Too many comments in the last minute. Wait and try again.")
+
+
+async def limit_memory_write(ctx: Auth) -> None:
+    """Refuse a member writing claims or notes into memory faster than people do.
+
+    Every write keeps a revision and an audit entry, so without a rate one script could
+    grow the shared database without end. With the same per-process floor as the table
+    write limit when the shared limiter cannot count.
+    """
+    decision = await rate_limit.consume_with_local_floor(
+        surface="memory_write",
+        caller=f"org:{ctx.organization_id}:user:{ctx.subject_id}",
+        limit=rate_limit.memory_write_limit(),
+    )
+    _refuse_if_over(decision, "Too many memory changes in the last minute. Wait and try again.")
+
+
 async def limit_eval_comparison(ctx: Auth) -> AsyncGenerator[None]:
     """Bound interactive comparisons per person and organization, including the console.
 
@@ -1920,6 +1999,22 @@ async def limit_coding_revert(ctx: Auth) -> None:
             surface="coding_revert", caller=caller, limit=rate_limit.Limit(attempts=attempts)
         )
         _refuse_if_over(decision, "Too many task reverts. Wait and try again.")
+
+
+async def limit_draft_correction(ctx: Auth) -> None:
+    """Bound saved draft corrections per person and organization, even without Redis.
+
+    Each may queue a lesson the organization's memory maintenance reads with a model,
+    so a script must not save them faster than a person edits drafts.
+    """
+    for caller, attempts in (
+        (f"org:{ctx.organization_id}:user:{ctx.subject_id}", 10),
+        (f"org:{ctx.organization_id}", 60),
+    ):
+        decision = await rate_limit.consume_with_local_floor(
+            surface="draft_correction", caller=caller, limit=rate_limit.Limit(attempts=attempts)
+        )
+        _refuse_if_over(decision, "Too many draft edits in the last minute. Wait and try again.")
 
 
 async def limit_fork(ctx: Auth) -> None:
@@ -2226,38 +2321,6 @@ async def limit_embed_dictation(request: Request) -> None:
     _refuse_if_over(decision, "Too many dictations in the last minute. Wait and try again.")
 
 
-class RequireOrgRole:
-    """Dependency that verifies the requester has one of the allowed roles in the active org.
-
-    Usage::
-
-        @router.delete("/{org_id}")
-        async def delete(org: RequireOwner, ...) -> None: ...
-    """
-
-    def __init__(self, *allowed_roles: str) -> None:
-        self.allowed_roles = set(allowed_roles)
-
-    async def __call__(self, org: ActiveOrg, user: CurrentUser, db: DBSession) -> Organization:
-        membership = await _member_repo.get(db, organization_id=org.id, user_id=user.id)
-        if not membership or membership.role not in self.allowed_roles:
-            raise AuthorizationError(
-                message="Insufficient organization role",
-                details={"required": list(self.allowed_roles), "org_id": str(org.id)},
-            )
-        return org
-
-
-RequireOwner = Annotated[Organization, Depends(RequireOrgRole(OrgRole.OWNER.value))]
-RequireAdminPlus = Annotated[
-    Organization, Depends(RequireOrgRole(OrgRole.OWNER.value, OrgRole.ADMIN.value))
-]
-RequireMemberPlus = Annotated[
-    Organization,
-    Depends(RequireOrgRole(OrgRole.OWNER.value, OrgRole.ADMIN.value, OrgRole.MEMBER.value)),
-]
-
-
 # is_app_admin is a global flag on the User model - independent of team
 # membership. Routes guarded by this dep (e.g. /admin/users) stay reachable
 # even when teams are disabled, so the dep itself must not be gated.
@@ -2277,7 +2340,9 @@ async def require_deployment_mcp_scope(request: Request, user: CurrentUser) -> N
     caller = _key_caller(request)
     if caller is not None and not user.is_app_admin:
         raise AuthorizationError(message="App admin privileges required")
-    if caller is not None and (caller.surface != "mcp" or not caller.context.is_app_admin):
+    if caller is not None and (
+        caller.surface != "mcp" or not PrincipalService.app_admin_bypass_for(caller.context)
+    ):
         raise AuthorizationError(
             message="This operation requires an external OAuth grant with deployment:admin",
             details={"required_scope": "deployment:admin"},
@@ -3018,3 +3083,19 @@ ProjectFilesystemGatewaySvc = Annotated[
     ProjectFilesystemGateway, Depends(get_project_filesystem_gateway)
 ]
 ProjectFilesystemToken = Annotated[SecretStr | None, Depends(get_project_filesystem_token)]
+
+
+def get_classification_request_principal(
+    request: Request, admitted: Auth, user: CurrentUser
+) -> Principal:
+    """Use the authenticated actor and admission already resolved for this request."""
+    key = _key_caller(request)
+    return PrincipalService.request_facts(
+        user=user,
+        admitted=admitted,
+        impersonator_id=current_impersonator(),
+        deployment_admin_granted=key is not None and key.deployment_admin_granted,
+    )
+
+
+ClassificationRequestPrincipal = Annotated[Principal, Depends(get_classification_request_principal)]
